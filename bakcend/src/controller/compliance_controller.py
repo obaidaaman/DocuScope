@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models.db_models import ComplianceAudit, DeliverableSection, Document, ReviewItem
-from ..reconciliation.schemas import ComplianceCheckRequest
+from ..models.pydantic_models import ComplianceCheckRequest
 from ..reconciliation.compliance import check_and_broadcast_compliance
 
 

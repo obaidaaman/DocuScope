@@ -6,7 +6,7 @@ from ...database import AsyncSessionLocal
 from ...models.db_models import Document, DocumentChunk
 from ...websocket.manager import ws_manager
 from ...ingestion.pipeline import run_document_ingestion
-from ..schemas import ReconciliationState
+from ...models.pydantic_models import ReconciliationState
 
 
 # node 1 - ingest and chunk docs if not already parsed

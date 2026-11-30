@@ -11,19 +11,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // Reconciliation state
   const selectedDocIds = ref([])
-  const similarityThreshold = ref(0.45)
+  const similarityThreshold = ref(0.65)
   const maxPairs = ref(300)
   const activeThreadId = ref('')
   const clustersPreview = ref(null)
   const reconciliationResult = ref(null)
   const reviewItems = ref([])
   const deliverables = ref([])
+  const deliverableReport = ref(null)
   const complianceAudit = ref(null)
 
   // Loading flags
   const isPreviewing = ref(false)
   const isReconciling = ref(false)
   const isResolving = ref(false)
+  const isBuildingDeliverable = ref(false)
   const isCheckingCompliance = ref(false)
   const isFinalizingDeliverable = ref(false)
   const isUploading = ref(false)
@@ -80,9 +82,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     try {
       const { data } = await api.get(`/projects/${projectId}`)
       currentProject.value = data
-      // auto select first 3 parsed docs by default if available
+      if (data?.latest_run?.thread_id) {
+        activeThreadId.value = data.latest_run.thread_id
+      } else {
+        activeThreadId.value = ''
+      }
+      deliverableReport.value = null
+      reviewItems.value = []
+      deliverables.value = []
+      // auto select parsed docs by default if available
       const parsed = data.documents?.filter(d => d.status === 'PARSED') || []
-      selectedDocIds.value = parsed.slice(0, 3).map(d => d.id)
+      selectedDocIds.value = parsed.map(d => d.id)
     } catch (err) {
       actionError.value = errorMessage(err)
     } finally {
@@ -188,6 +198,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         thread_id: thread
       }
       complianceAudit.value = null
+      deliverableReport.value = null
       const { data } = await api.post('/reconciliation/reconcile', payload)
       reconciliationResult.value = data
       activeThreadId.value = data.thread_id
@@ -221,8 +232,32 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     try {
       const { data } = await api.get(`/reconciliation/${tid}/deliverables`)
       deliverables.value = data
+      return data
     } catch (err) {
       actionError.value = errorMessage(err)
+      return []
+    }
+  }
+
+  async function buildFinalDeliverable(force = false) {
+    if (!activeThreadId.value) return null
+    isBuildingDeliverable.value = true
+    actionError.value = ''
+    try {
+      const { data } = await api.post(
+        `/reconciliation/${activeThreadId.value}/build-deliverable?force=${force}`
+      )
+      deliverableReport.value = data
+      if (data?.sections) {
+        deliverables.value = data.sections
+      }
+      await refreshCurrentProject()
+      return data
+    } catch (err) {
+      actionError.value = errorMessage(err)
+      throw new Error(errorMessage(err))
+    } finally {
+      isBuildingDeliverable.value = false
     }
   }
 
@@ -271,7 +306,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  async function resolveConflict(reviewItemId, action, chosenDocId = null, customText = null) {
+  async function resolveConflict(reviewItemId, action, chosenDocId = null, customText = null, chosenOptionId = null) {
     if (!activeThreadId.value) return
     isResolving.value = true
     actionError.value = ''
@@ -283,6 +318,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             review_item_id: reviewItemId,
             action,
             chosen_doc_id: chosenDocId,
+            chosen_option_id: chosenOptionId,
             custom_text: customText
           }
         ]
@@ -451,6 +487,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       activeThreadId.value = data.thread_id
       selectedDocIds.value = data.doc_ids || []
       complianceAudit.value = null
+      deliverableReport.value = null
 
       connectWebSocket(data.thread_id, onStageAdvance)
       startReconciliationSyncPolling(data.thread_id, onStageAdvance)
@@ -480,6 +517,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const { data } = await api.post('/reconciliation/start-live-from-docs', payload)
       activeThreadId.value = data.thread_id
       complianceAudit.value = null
+      deliverableReport.value = null
 
       connectWebSocket(data.thread_id, onStageAdvance)
       startReconciliationSyncPolling(data.thread_id, onStageAdvance)
@@ -509,6 +547,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     reconciliationResult.value = null
     reviewItems.value = []
     deliverables.value = []
+    deliverableReport.value = null
     complianceAudit.value = null
     livePipelineActive.value = false
     liveStatusStage.value = ''
@@ -530,6 +569,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     reconciliationResult,
     reviewItems,
     deliverables,
+    deliverableReport,
     complianceAudit,
     pendingReviewCount,
     pendingConflictCount,
@@ -540,6 +580,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     isPreviewing,
     isReconciling,
     isResolving,
+    isBuildingDeliverable,
     isCheckingCompliance,
     isFinalizingDeliverable,
     actionError,
@@ -554,6 +595,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     runReconciliation,
     fetchReviewItems,
     fetchDeliverables,
+    buildFinalDeliverable,
     startComplianceCheck,
     finalizeDeliverable,
     resolveConflict,

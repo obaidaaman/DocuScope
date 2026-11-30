@@ -1,300 +1,216 @@
 import os
-import asyncio
-from typing import List, Dict, Any, Optional
+from collections import Counter
+from typing import List, Dict, Any, Optional, Set
 import networkx as nx
-from openai import AsyncOpenAI
-from pydantic import BaseModel
-from langchain_openai import ChatOpenAI
-from sqlalchemy import text, select
+from sqlalchemy import text, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from dotenv import load_dotenv
 
-from ..models.db_models import Document, DocumentChunk
-from .schemas import (
+from ..models.db_models import Document, DocumentChunk, DocumentClaim
+from ..models.pydantic_models import (
     TopicCluster,
     Passage,
     SectionClaim,
-    DocumentExtraction,
-    AlignedTopicList
+)
+from .extractor import (
+    _extract_single_doc,
+    extract_all_document_claims,
+    EMBEDDING_MODEL,
+    openai_client,
 )
 
 load_dotenv()
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-EXTRACTOR_MODEL = os.getenv("OPENAI_EXTRACTOR_MODEL", "gpt-4o-mini")
-ALIGNER_MODEL = os.getenv("OPENAI_ALIGNER_MODEL", "gpt-4o")
-EMBEDDING_MODEL = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
-
-openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
 
 
-class _DocProfileOutput(BaseModel):
-    doc_type: str
-    execution_status: str
-    governance_summary: str
-    claims: List[SectionClaim]
-
-
-_extractor_base = ChatOpenAI(model=EXTRACTOR_MODEL, temperature=0)
-_aligner_base = ChatOpenAI(model=ALIGNER_MODEL, temperature=0)
-extractor_llm = _extractor_base.with_structured_output(_DocProfileOutput, include_raw=True)
-aligner_llm = _aligner_base.with_structured_output(AlignedTopicList, include_raw=True)
-
-
-def _est_tokens(llm_obj: ChatOpenAI, text_str: str) -> int:
-    try:
-        return llm_obj.get_num_tokens(text_str)
-    except Exception:
-        return max(1, len(text_str) // 4)
-
-
-def _usage_counts(raw_msg: Any) -> tuple:
-    usage = getattr(raw_msg, "usage_metadata", None) or {}
-    return usage.get("input_tokens", "N/A"), usage.get("output_tokens", "N/A")
-
-
-
-async def _extract_single_doc(doc_id: int, filename: str, chunks: List[DocumentChunk]) -> DocumentExtraction:
-    chunk_blocks = []   
-    for c in chunks:
-        block = f"[CHUNK {c.chunk_index} | PAGE {c.page_number}]\n{c.raw_text.strip()}"
-        if c.tables_html:
-            tables_str = "\n".join(c.tables_html) if isinstance(c.tables_html, list) else str(c.tables_html)
-            block += f"\n[STRUCTURED TABLES IN CHUNK {c.chunk_index}]:\n{tables_str}"
-        chunk_blocks.append(block)
-
-    chunks_text = "\n\n".join(chunk_blocks)
-
-    # previous 1-claim-per-chunk prompt:
-    # prompt = f"""Analyze this document and extract its identity and section-level factual claims.
-    # 1. Determine doc_type (e.g. Master Services Agreement, Statement of Work, Proposed Change Order, Security Exhibit).
-    # 2. Determine execution_status: check for draft warnings, unsigned blocks, or active terms ('SIGNED/ACTIVE' vs 'DRAFT/UNSIGNED').
-    # 3. For EVERY chunk, extract a concise factual claim capturing numbers, fees, days, percentages, notice periods, and governance rules.
-    # DOCUMENT FILENAME: {filename}
-    # {chunks_text}"""
-
-    prompt = f"""Analyze this document and decompose it into atomic, self-contained factual claims.
-1. doc_type: Identify the document's role or type (e.g. primary policy/agreement, addendum, schedule, change request, report, bill/statement, specification).
-2. execution_status: State whether it is signed/approved/active or draft/unsigned/proposed, including who signed or approved it (names & titles) and any notes about missing approvals.
-3. governance_summary: Summarize any precedence/hierarchy rules, conditions required to amend or override another document (e.g. required cross-references, specific approver roles, or effective dates), and parent document references.
-4. claims (ATOMIC DECOMPOSITION - multiple claims per chunk_index allowed and required):
-   - Do NOT squash multiple sub-clauses, bullet points, or table rows from one chunk into a single claim.
-   - Emit a SEPARATE SectionClaim (using the chunk's chunk_index) for EVERY numbered sub-section, bullet item, table row, numerical figure, rate, limit/cap, prohibition, summary total, date, or approval block.
-   - Preserve exact numbers, quantities, units, dates, percentages, and conditions in each claim.
-
-DOCUMENT FILENAME: {filename}
-{chunks_text}"""
-
-    chunk_nums = [c.chunk_index for c in chunks]
-    est_in = _est_tokens(_extractor_base, prompt)
-    print(f"[EXTRACTOR -> START] Model: {EXTRACTOR_MODEL} | Doc #{doc_id} ({filename}) | Chunks: {chunk_nums} | Est Input Tokens: {est_in}")
-
-    raw_res = await extractor_llm.ainvoke(prompt)
-    res: _DocProfileOutput = raw_res["parsed"]
-    in_tok, out_tok = _usage_counts(raw_res.get("raw"))
-    print(f"[EXTRACTOR -> DONE]  Doc #{doc_id} ({filename}) | Chunks: {chunk_nums} | Input Tokens: {in_tok} | Output Tokens: {out_tok}")
-
-    return DocumentExtraction(
-        doc_id=doc_id,
-        filename=filename,
-        doc_type=res.doc_type,
-        execution_status=res.execution_status,
-        governance_summary=res.governance_summary,
-        claims=res.claims
-    )
-
-
-# group chunks by doc and run extraction in parallel
-async def extract_all_document_claims(db: AsyncSession, doc_ids: List[int]) -> List[DocumentExtraction]:
-    stmt = (
-        select(Document.id, Document.filename, DocumentChunk)
-        .join(DocumentChunk, Document.id == DocumentChunk.document_id)
-        .where(Document.id.in_(doc_ids))
-        .order_by(Document.id, DocumentChunk.chunk_index)
-    )
-    rows = (await db.execute(stmt)).fetchall()
-
-    doc_map: Dict[int, Dict[str, Any]] = {}
-    for d_id, fname, chunk in rows:
-        if d_id not in doc_map:
-            doc_map[d_id] = {"filename": fname, "chunks": []}
-        doc_map[d_id]["chunks"].append(chunk)
-
-    tasks = [
-        _extract_single_doc(d_id, data["filename"], data["chunks"])
-        for d_id, data in doc_map.items()
-    ]
-    return list(await asyncio.gather(*tasks))
+async def fetch_matching_claim_pairs(
+    db: AsyncSession,
+    doc_ids: List[int],
+    similarity_threshold: float = 0.65,
+) -> List[Dict[str, Any]]:
+    """Finds all cross-document claim pairs whose pgvector cosine similarity meets the threshold."""
+    sql = text("""
+        SELECT
+            c1.id AS claim_a,
+            c2.id AS claim_b,
+            (1 - (c1.embedding <=> c2.embedding)) AS similarity
+        FROM document_claims c1
+        JOIN document_claims c2
+          ON c1.document_id < c2.document_id
+        WHERE c1.document_id = ANY(:doc_ids)
+          AND c2.document_id = ANY(:doc_ids)
+          AND c1.embedding IS NOT NULL
+          AND c2.embedding IS NOT NULL
+          AND (1 - (c1.embedding <=> c2.embedding)) >= :threshold;
+    """)
+    res = await db.execute(sql, {
+        "doc_ids": doc_ids,
+        "threshold": similarity_threshold,
+    })
+    return [dict(row._mapping) for row in res]
 
 
 async def build_topic_clusters(
     db: AsyncSession,
     doc_ids: List[int],
-    similarity_threshold: float = 0.45,
+    similarity_threshold: float = 0.65,
     max_pairs: int = 500,
     doc_extractions: Optional[List[Dict[str, Any]]] = None
 ) -> List[TopicCluster]:
+    """
+    Step 3 — Group Same-Topic Facts Together & Trust Unique Facts:
+    1. Ensures every claim across `doc_ids` is saved & embedded in `document_claims` (pgvector).
+    2. Queries cross-document matching claim pairs via pgvector cosine similarity.
+    3. Chains 2, 3, or N documents' matching claims into ONE single TopicCluster via `nx.connected_components`.
+    4. Automatically marks all unmatched unique claims (across ALL documents 1..N) as `status = 'APPROVED'`.
+    """
     if len(doc_ids) < 2:
         return []
 
-    # reuse extractions from graph node if already ran, else run here
-    extractions = (
-        [DocumentExtraction(**e) for e in doc_extractions]
-        if doc_extractions
-        else await extract_all_document_claims(db, doc_ids)
+    # Ensure claims and pgvector embeddings exist in PostgreSQL for all selected documents
+    await extract_all_document_claims(db, doc_ids)
+
+    # Reset claim statuses for this batch before computing unique approvals vs topic buckets
+    await db.execute(
+        update(DocumentClaim)
+        .where(DocumentClaim.document_id.in_(doc_ids))
+        .values(status="PENDING")
     )
-    if not extractions:
+    await db.flush()
+
+    # Pull all full claims + document metadata in one query
+    rows = (
+        await db.execute(
+            select(DocumentClaim, Document)
+            .join(Document, DocumentClaim.document_id == Document.id)
+            .where(DocumentClaim.document_id.in_(doc_ids))
+            .order_by(DocumentClaim.document_id, DocumentClaim.page_number, DocumentClaim.id)
+        )
+    ).all()
+
+    if not rows:
         return []
 
-    stmt = select(DocumentChunk).where(DocumentChunk.document_id.in_(doc_ids))
-    all_chunks = (await db.execute(stmt)).scalars().all()
-    chunk_lookup = {(c.document_id, c.chunk_index): c for c in all_chunks}
-    doc_lookup = {e.doc_id: e for e in extractions}
+    claim_lookup: Dict[int, tuple[DocumentClaim, Document]] = {}
+    docs_seen: Dict[int, Document] = {}
+    for cl_row, doc_row in rows:
+        claim_lookup[cl_row.id] = (cl_row, doc_row)
+        docs_seen[doc_row.id] = doc_row
 
-    # keep all atomic claims per chunk instead of overwriting with a single dict entry
-    # claim_lookup = {(e.doc_id, cl.chunk_index): cl for e in extractions for cl in e.claims}
-    claims_by_chunk: Dict[Any, List[SectionClaim]] = {}
-    for e in extractions:
-        for cl in e.claims:
-            claims_by_chunk.setdefault((e.doc_id, cl.chunk_index), []).append(cl)
-
-    summary_blocks = []
     governance_lines = []
-    for e in extractions:
-        gov_info = f" | GOVERNANCE: {e.governance_summary}" if e.governance_summary else ""
+    for d_id in sorted(docs_seen.keys()):
+        d = docs_seen[d_id]
+        gov_info = f" | GOVERNANCE: {d.governance_summary}" if d.governance_summary else ""
         governance_lines.append(
-            f"- Doc #{e.doc_id} ({e.filename}) [{e.doc_type} | {e.execution_status}]{gov_info}"
+            f"- Doc #{d.id} ({d.filename}) [{d.doc_type or 'Document'} | {d.execution_status or 'UNKNOWN'}]{gov_info}"
         )
-        lines = [f"  - chunk_index={cl.chunk_index} ({cl.section_title}): {cl.claim}" for cl in e.claims]
-        summary_blocks.append(
-            f"=== DOC ID: {e.doc_id} | {e.filename} | TYPE: {e.doc_type} | STATUS: {e.execution_status}{gov_info} ===\n"
-            + "\n".join(lines)
-        )
-
     global_governance_context = "\n".join(governance_lines)
 
-    # previous coarse alignment prompt:
-    # align_prompt = f"""You are a Legal & Commercial Reconciliation Architect.
-    # Group the extracted section claims across these documents into comparative reconciliation topics (e.g., Project Fees & Pricing, Invoice Payment Window, Service Availability & SLA, Security Incident Notice, Contract Governance & Amendment Validity).
-    # Rules:
-    # - Every commercial, operational, financial, or governance topic shared across 2 or more documents must become a topic cluster.
-    # - Include all relevant (doc_id, chunk_index) pairs for each topic (a doc can have multiple chunks in the same topic, like preamble + signature status).
-    # EXTRACTED DOCUMENT CLAIMS:
-    # {chr(10).join(summary_blocks)}"""
+    # Cross-document pgvector similarity match
+    pairs = await fetch_matching_claim_pairs(
+        db=db,
+        doc_ids=doc_ids,
+        similarity_threshold=similarity_threshold,
+    )
 
-    align_prompt = f"""You are a meticulous Cross-Document Reconciliation Architect.
-Align the extracted atomic claims across these documents into clean, exhaustive comparative topic clusters.
+    graph = nx.Graph()
+    for p in pairs:
+        a_id = int(p["claim_a"])
+        b_id = int(p["claim_b"])
+        if a_id in claim_lookup and b_id in claim_lookup:
+            graph.add_edge(a_id, b_id, weight=float(p["similarity"]))
 
-CRITICAL CLUSTERING REQUIREMENTS:
+    components = list(nx.connected_components(graph))
 
-1. EXHAUSTIVE SUBSTANTIVE COVERAGE (NO RELEVANT CLAIM OR CHUNK LEFT BEHIND):
-   Every substantive commercial, financial, operational, and legal subject shared across 2 or more documents MUST be aligned into its own dedicated topic cluster.
-   Specifically check and align:
-   a) PAYMENT TERMS & INVOICE PAYMENT SCHEDULE:
-      - Pair all payment terms and windows (e.g. Net 45 in primary agreement, Net 30 in SOW, Net 15 on Invoices).
-      - If payment terms appear in an invoice header/preamble chunk (such as chunk 0), you MUST include that chunk in this topic.
-   b) LATE PAYMENT FEES & SERVICE PENALTIES:
-      - Pair all late payment interest rates, fees, and operational consequences (e.g. 1.0%/mo in primary agreement, 2.0%/mo in SOW, 3.0%/mo penalty and sandbox/service suspension in invoice remittance chunks).
-   c) NOT-TO-EXCEED (NTE) BUDGET CAPS & CUMULATIVE SPEND:
-      - Pair contract NTE budget caps (original SOW cap, Change Order revised cap) with cumulative spend totals and billing trackers (e.g. invoice financial summary & cumulative total billed chunk).
-   d) PERFORMANCE WARRANTIES & DEFECT REMEDIES:
-      - Pair warranty durations, scope of deliverables covered, and post-warranty defect remedy terms (e.g. 90-day warranty on all deliverables at no charge vs 30-day warranty on ETL only with T&M billing).
-   e) TRAVEL & EXPENSE REIMBURSEMENT POLICIES:
-      - Pair travel pre-approval requirements and allowances (e.g. primary agreement Travel Authorization Form requirement vs SOW unapproved monthly travel allowance vs Change Order travel freeze vs Invoice travel line items).
-   f) LABOR RATES & RESOURCE ALLOCATION:
-      - Pair hourly rate cards and caps across primary agreements, SOWs, and Change Orders with billed hourly rates in invoice line items.
-   g) INTELLECTUAL PROPERTY & DELIVERABLE OWNERSHIP:
-      - Pair work made for hire / ownership clauses with vendor retention or restrictive license clauses.
-   h) TERMINATION FOR CONVENIENCE & PENALTIES:
-      - Pair termination notice periods, convenience rights (Client vs Vendor), and early termination fees.
-   i) LIMITATION OF LIABILITY:
-      - Pair aggregate liability caps across agreements and SOWs.
-   j) GOVERNING LAW, VENUE & DISPUTE FORUM:
-      - Pair governing law (e.g. NY vs CA) and dispute resolution forums (court vs arbitration).
-   k) GOVERNANCE & PRECEDENCE:
-      - Pair order of precedence rules and signature requirements with signature blocks and override attempts across documents.
+    matched_claim_ids: Set[int] = set()
+    valid_components: List[List[int]] = []
+    for comp in components:
+        comp_docs = {claim_lookup[cid][0].document_id for cid in comp if cid in claim_lookup}
+        if len(comp_docs) >= 2:
+            sorted_cids = sorted(
+                comp,
+                key=lambda cid: (
+                    claim_lookup[cid][0].document_id,
+                    claim_lookup[cid][0].page_number,
+                    cid,
+                ),
+            )
+            valid_components.append(sorted_cids)
+            matched_claim_ids.update(sorted_cids)
 
-2. MULTI-TOPIC CHUNKS:
-   - A single chunk frequently covers multiple distinct subjects (e.g. a chunk may contain Payment Terms, Late Fees, and Travel; another chunk may contain Warranty and Liability; an invoice chunk may contain Line Items, Cumulative Financial Summary, and Remittance Penalties).
-   - You MUST include a chunk in EVERY topic cluster it is relevant to. Never omit a chunk from a topic cluster just because it was assigned to another.
+    # Auto-approve all unique claims (mentioned in only 1 document with no match elsewhere)
+    unique_claim_ids = [cid for cid in claim_lookup.keys() if cid not in matched_claim_ids]
+    if unique_claim_ids:
+        await db.execute(
+            update(DocumentClaim)
+            .where(DocumentClaim.id.in_(unique_claim_ids))
+            .values(status="APPROVED")
+        )
+    await db.commit()
 
-3. HEADER AND FOOTER CHUNKS:
-   - Do NOT create a cluster purely for routine chronological dates (e.g. SOW dated after MSA).
-   - However, any header or footer chunk that specifies commercial terms (payment terms, billing periods, cumulative budget trackers, late penalties, or remittance terms) MUST be included in the corresponding substantive clusters.
+    print(
+        f"[STEP 3 CLUSTERER] Docs: {doc_ids} | Total Claims: {len(claim_lookup)} | "
+        f"Cross-Doc Pairs: {len(pairs)} | Topic Buckets: {len(valid_components)} | "
+        f"Auto-Approved Unique Claims: {len(unique_claim_ids)}"
+    )
 
-4. ONE CLUSTER PER UNIQUE SUBJECT (ZERO DUPLICATE TOPICS):
-   - For each distinct subject, include ALL documents that discuss it in ONE single cluster. Do not create pairwise duplicate clusters (e.g. combine all documents discussing payment terms into one "Payment Terms & Invoicing Schedule" cluster).
-
-5. Include all relevant (doc_id, chunk_index) pairs for each topic cluster.
-
-EXTRACTED DOCUMENT CLAIMS:
-{chr(10).join(summary_blocks)}"""
-
-    all_chunk_refs = [f"Doc{c.document_id}:C{c.chunk_index}" for c in all_chunks]
-    est_in = _est_tokens(_aligner_base, align_prompt)
-    print(f"[ALIGNER -> START]   Model: {ALIGNER_MODEL} | Docs: {doc_ids} | Chunks ({len(all_chunk_refs)}): {all_chunk_refs} | Est Input Tokens: {est_in}")
-
-    raw_aligned = await aligner_llm.ainvoke(align_prompt)
-    aligned: AlignedTopicList = raw_aligned["parsed"]
-    in_tok, out_tok = _usage_counts(raw_aligned.get("raw"))
-    print(f"[ALIGNER -> DONE]    Docs: {doc_ids} | Clusters Created: {len(aligned.topics)} | Input Tokens: {in_tok} | Output Tokens: {out_tok}")
+    # Deterministic ordering of topic buckets
+    valid_components.sort(
+        key=lambda cids: (
+            claim_lookup[cids[0]][0].document_id,
+            claim_lookup[cids[0]][0].page_number,
+            cids[0],
+        )
+    )
 
     clusters: List[TopicCluster] = []
-    seen_chunk_sets: Dict[Any, TopicCluster] = {}
-    dabba_counter = 1
+    for dabba_id, cids in enumerate(valid_components, 1):
+        bucket_claims: List[SectionClaim] = []
+        bucket_passages: List[Passage] = []
+        bucket_docs: Set[int] = set()
+        titles: List[str] = []
 
-    # map aligned pairs back to actual chunks from db
-    for topic in aligned.topics:
-        passages: List[Passage] = []
-        matched_docs = set()
-        seen_pairs = set()
+        for cid in cids:
+            cl_row, doc_row = claim_lookup[cid]
+            bucket_docs.add(cl_row.document_id)
+            if cl_row.section_title:
+                titles.append(cl_row.section_title)
 
-        for m in topic.matched_chunks:
-            key = (m.doc_id, m.chunk_index)
-            if key in seen_pairs or key not in chunk_lookup:
-                continue
-            seen_pairs.add(key)
+            sec_claim = SectionClaim(
+                claim_id=cl_row.id,
+                doc_id=cl_row.document_id,
+                filename=doc_row.filename,
+                chunk_index=cl_row.chunk_index,
+                page_number=cl_row.page_number,
+                section_title=cl_row.section_title,
+                claim=cl_row.claim,
+                exact_quote=cl_row.exact_quote,
+                source_type=cl_row.source_type if cl_row.source_type in ("TEXT", "TABLE", "IMAGE") else "TEXT",
+                status="PENDING",
+            )
+            bucket_claims.append(sec_claim)
 
-            chunk_obj = chunk_lookup[key]
-            doc_ext = doc_lookup.get(m.doc_id)
-            chunk_claims = claims_by_chunk.get(key, [])
-            combined_claims = " | ".join(f"[{cl.section_title}] {cl.claim}" for cl in chunk_claims) if chunk_claims else None
-            matched_docs.add(m.doc_id)
-
-            passage_text = chunk_obj.raw_text
-            if chunk_obj.tables_html:
-                t_html = "\n".join(chunk_obj.tables_html) if isinstance(chunk_obj.tables_html, list) else str(chunk_obj.tables_html)
-                passage_text = f"{passage_text}\n\n[Table HTML]:\n{t_html}"
-
-            passages.append(Passage(
-                doc_id=m.doc_id,
-                filename=doc_ext.filename if doc_ext else None,
-                doc_type=doc_ext.doc_type if doc_ext else None,
-                execution_status=doc_ext.execution_status if doc_ext else None,
-                chunk_index=m.chunk_index,
-                page_number=chunk_obj.page_number,
-                extracted_claim=combined_claims,
-                text=passage_text
+            bucket_passages.append(Passage(
+                doc_id=cl_row.document_id,
+                filename=doc_row.filename,
+                doc_type=doc_row.doc_type,
+                execution_status=doc_row.execution_status,
+                chunk_index=cl_row.chunk_index,
+                page_number=cl_row.page_number,
+                extracted_claim=f"[{cl_row.section_title}] {cl_row.claim}",
+                text=cl_row.exact_quote,
             ))
 
-        if len(matched_docs) >= 2:
-            # merge topics that point to the exact same set of chunks
-            chunk_signature = frozenset(seen_pairs)
-            if chunk_signature in seen_chunk_sets:
-                existing = seen_chunk_sets[chunk_signature]
-                existing.topic_hint = f"{existing.topic_hint}; {topic.topic_name}"
-                continue
+        topic_hint = Counter(titles).most_common(1)[0][0] if titles else f"Topic Bucket #{dabba_id}"
 
-            new_cluster = TopicCluster(
-                dabba_id=dabba_counter,
-                topic_hint=topic.topic_name,
-                governance_context=global_governance_context,
-                document_ids=sorted(matched_docs),
-                passages=passages,
-                total_chunks=len(passages)
-            )
-            seen_chunk_sets[chunk_signature] = new_cluster
-            clusters.append(new_cluster)
-            dabba_counter += 1
+        clusters.append(TopicCluster(
+            dabba_id=dabba_id,
+            topic_hint=topic_hint,
+            governance_context=global_governance_context,
+            document_ids=sorted(bucket_docs),
+            claims=bucket_claims,
+            passages=bucket_passages,
+            total_chunks=len(bucket_claims),
+        ))
 
     return clusters
 

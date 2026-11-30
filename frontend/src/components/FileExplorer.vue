@@ -1,7 +1,8 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useAuthStore } from '../stores/auth'
+import { apiUrl } from '../api/client'
 
 const props = defineProps({
   onOpenChunks: {
@@ -25,6 +26,10 @@ const isDragging = ref(false)
 const fileInput = ref(null)
 const liveFileInput = ref(null)
 
+// Completed Run Two-Folder State ('documents' | 'report' | null)
+const activeFolder = ref(null)
+const uploadWorkspaceMode = ref(false)
+
 // Organization creation state
 const orgNameInput = ref('')
 const creatingOrg = ref(false)
@@ -39,12 +44,46 @@ const greeting = computed(() => {
   return 'Good evening'
 })
 
+const latestRun = computed(() => workspace.currentProject?.latest_run || null)
+const isThreadCompleted = computed(
+  () => latestRun.value?.status === 'COMPLETED' && !uploadWorkspaceMode.value
+)
+
+watch(
+  () => workspace.currentProjectId,
+  () => {
+    activeFolder.value = null
+    uploadWorkspaceMode.value = false
+    searchQuery.value = ''
+  }
+)
+
+watch(
+  () => latestRun.value?.status,
+  (newStatus) => {
+    if (newStatus === 'COMPLETED') {
+      uploadWorkspaceMode.value = false
+    }
+  }
+)
+
 const filteredDocs = computed(() => {
   const docs = workspace.currentDocs || []
   if (!searchQuery.value.trim()) return docs
   const q = searchQuery.value.toLowerCase()
   return docs.filter(d => d.filename.toLowerCase().includes(q))
 })
+
+function docViewUrl(doc, inline = true) {
+  const path = doc.download_url || `/documents/${doc.id}/download`
+  return apiUrl(`${path}?inline=${inline}`)
+}
+
+function reportPdfUrl(inline = true) {
+  if (!latestRun.value?.thread_id) return '#'
+  const path = latestRun.value.report_pdf_url || `/reconciliation/${latestRun.value.thread_id}/report-pdf`
+  return apiUrl(`${path}?inline=${inline}`)
+}
 
 async function handleCreateOrg() {
   if (!orgNameInput.value.trim()) {
@@ -149,7 +188,7 @@ function deselectAll() {
 
 <template>
   <div class="studio-home">
-    <!-- Greeting Header (Reducto Studio style) -->
+    <!-- Greeting Header -->
     <div class="studio-greeting">
       <h1>{{ greeting }}, {{ auth.user?.first_name || 'there' }}.</h1>
     </div>
@@ -179,9 +218,224 @@ function deselectAll() {
       <p v-if="orgError" class="form-error">{{ orgError }}</p>
     </div>
 
-    <!-- 2. Main Studio Home Content -->
+    <!-- ======================================================================= -->
+    <!-- 2A. COMPLETED THREAD VIEW: TWO FOLDERS (Documents & Report)             -->
+    <!-- ======================================================================= -->
+    <template v-else-if="isThreadCompleted">
+      <!-- Completed Toolbar & Breadcrumb -->
+      <div class="studio-toolbar">
+        <div class="toolbar-left">
+          <select
+            v-if="workspace.projects.length"
+            class="filter-pill"
+            :value="workspace.currentProjectId"
+            @change="(e) => workspace.selectProject(Number(e.target.value))"
+            aria-label="Active project"
+          >
+            <option v-for="p in workspace.projects" :key="p.id" :value="p.id">
+              {{ p.name }}
+            </option>
+          </select>
+
+          <div class="folder-breadcrumb">
+            <button class="crumb-btn" :class="{ active: !activeFolder }" @click="activeFolder = null">
+              {{ workspace.currentProject?.name || 'Workspace' }}
+            </button>
+            <template v-if="activeFolder">
+              <span class="crumb-sep">/</span>
+              <span class="crumb-current">
+                {{ activeFolder === 'documents' ? 'Documents' : 'Report' }}
+              </span>
+            </template>
+          </div>
+
+          <span class="status-pill parsed">
+            <span class="s-dot"></span>
+            COMPLETED · {{ latestRun.thread_id }}
+          </span>
+        </div>
+
+        <div class="toolbar-right">
+          <button
+            class="filter-btn"
+            @click="uploadWorkspaceMode = true; activeFolder = null"
+          >
+            Upload / Re-run
+          </button>
+          <button
+            class="btn-studio-black"
+            @click="emit('open-new-project-modal')"
+          >
+            + Create project
+          </button>
+        </div>
+      </div>
+
+      <!-- Root View: Two Folders (Documents + Report) -->
+      <div v-if="!activeFolder" class="folders-grid">
+        <button class="folder-card" @click="activeFolder = 'documents'">
+          <div class="folder-icon-wrap">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M3 6.5A2.5 2.5 0 0 1 5.5 4h3.9a2 2 0 0 1 1.6.8l1.2 1.6a1 1 0 0 0 .8.4h5.5A2.5 2.5 0 0 1 21 9.3v8.2a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-11Z"
+                fill="#18181B"
+              />
+            </svg>
+          </div>
+          <div class="folder-meta">
+            <h3>Documents</h3>
+            <p>{{ workspace.currentDocs.length }} source PDF{{ workspace.currentDocs.length === 1 ? '' : 's' }} uploaded</p>
+          </div>
+          <span class="folder-arrow">→</span>
+        </button>
+
+        <button class="folder-card" @click="activeFolder = 'report'">
+          <div class="folder-icon-wrap">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M3 6.5A2.5 2.5 0 0 1 5.5 4h3.9a2 2 0 0 1 1.6.8l1.2 1.6a1 1 0 0 0 .8.4h5.5A2.5 2.5 0 0 1 21 9.3v8.2a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-11Z"
+                fill="#18181B"
+              />
+            </svg>
+          </div>
+          <div class="folder-meta">
+            <h3>Report</h3>
+            <p>1 Deliverable PDF · {{ latestRun.report_filename || 'Final Reconciled Report' }}</p>
+          </div>
+          <span class="folder-arrow">→</span>
+        </button>
+      </div>
+
+      <!-- Folder 1: Documents -->
+      <div v-else-if="activeFolder === 'documents'" class="studio-table-wrap">
+        <div class="folder-subbar">
+          <button class="filter-btn" @click="activeFolder = null">← Back to folders</button>
+          <div class="search-wrap">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+            <input
+              v-model="searchQuery"
+              type="text"
+              placeholder="Search documents…"
+              class="search-bare"
+            />
+          </div>
+        </div>
+
+        <table class="studio-table">
+          <thead>
+            <tr>
+              <th>Document</th>
+              <th>Storage</th>
+              <th>Status</th>
+              <th>ID</th>
+              <th style="text-align: right">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="doc in filteredDocs" :key="doc.id">
+              <td class="doc-name-cell">{{ doc.filename }}</td>
+              <td>
+                <span class="steps-chip">
+                  {{ doc.s3_key ? 'Supabase S3' : 'Stored' }}
+                </span>
+              </td>
+              <td>
+                <span class="status-pill" :class="doc.status.toLowerCase()">
+                  <span class="s-dot"></span>
+                  {{ doc.status }}
+                </span>
+              </td>
+              <td class="mono-muted">#{{ doc.id }}</td>
+              <td class="actions-cell">
+                <a
+                  :href="docViewUrl(doc, true)"
+                  target="_blank"
+                  rel="noopener"
+                  class="row-action"
+                >
+                  Open PDF
+                </a>
+                <a
+                  :href="docViewUrl(doc, false)"
+                  class="row-action"
+                >
+                  Download
+                </a>
+                <button
+                  v-if="doc.status === 'PARSED'"
+                  class="row-action"
+                  @click="onOpenChunks(doc.id)"
+                >
+                  Inspect chunks
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Folder 2: Report -->
+      <div v-else-if="activeFolder === 'report'" class="studio-table-wrap">
+        <div class="folder-subbar">
+          <button class="filter-btn" @click="activeFolder = null">← Back to folders</button>
+        </div>
+
+        <table class="studio-table">
+          <thead>
+            <tr>
+              <th>Deliverable Report</th>
+              <th>Storage</th>
+              <th>Run Thread</th>
+              <th style="text-align: right">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="doc-name-cell">
+                {{ latestRun.report_filename || 'Deliverable_Report.pdf' }}
+              </td>
+              <td>
+                <span class="steps-chip">
+                  {{ latestRun.report_s3_key ? 'Supabase S3' : 'Stored PDF' }}
+                </span>
+              </td>
+              <td class="mono-muted">{{ latestRun.thread_id }}</td>
+              <td class="actions-cell">
+                <a
+                  :href="reportPdfUrl(true)"
+                  target="_blank"
+                  rel="noopener"
+                  class="row-action"
+                >
+                  Open PDF
+                </a>
+                <a
+                  :href="reportPdfUrl(false)"
+                  class="row-action"
+                >
+                  Download PDF
+                </a>
+                <button
+                  class="row-action"
+                  @click="props.onProceedToReconcile('deliverable')"
+                >
+                  View Clauses →
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </template>
+
+    <!-- ======================================================================= -->
+    <!-- 2B. ACTIVE UPLOAD & RECONCILE WORKSPACE (Before thread is COMPLETED)    -->
+    <!-- ======================================================================= -->
     <template v-else>
-      <!-- Single-Row Drop Strip (exact Reducto Studio Home drop bar) -->
+      <!-- Single-Row Drop Strip -->
       <div
         class="drop-strip"
         :class="{ dragging: isDragging }"
@@ -283,6 +537,13 @@ function deselectAll() {
           >
             Refresh
           </button>
+          <button
+            v-if="latestRun?.status === 'COMPLETED' && uploadWorkspaceMode"
+            class="filter-btn"
+            @click="uploadWorkspaceMode = false"
+          >
+            ← Back to Completed Folders
+          </button>
         </div>
 
         <div class="toolbar-right">
@@ -318,7 +579,7 @@ function deselectAll() {
         <p class="muted">Drop 2 or more PDF files in the bar above to parse and reconcile them.</p>
       </div>
 
-      <!-- Clean Minimalist Table (Reducto Studio Style) -->
+      <!-- Clean Minimalist Table -->
       <div v-else class="studio-table-wrap">
         <table class="studio-table">
           <thead>
@@ -404,6 +665,104 @@ function deselectAll() {
   font-weight: 500;
   letter-spacing: -0.025em;
   color: var(--ink);
+}
+
+/* Completed Run Two-Folder Explorer */
+.folder-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.crumb-btn {
+  background: none;
+  border: none;
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+.crumb-btn:hover,
+.crumb-btn.active {
+  color: var(--ink);
+  background: var(--paper-deep);
+}
+.crumb-sep {
+  color: var(--ink-faint);
+}
+.crumb-current {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.folders-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+}
+
+.folder-card {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  text-align: left;
+  padding: 22px 24px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color 0.16s ease, transform 0.16s ease, background 0.16s ease;
+}
+.folder-card:hover {
+  border-color: var(--ink);
+  background: var(--paper);
+  transform: translateY(-1px);
+}
+.folder-icon-wrap {
+  width: 48px;
+  height: 48px;
+  border-radius: 10px;
+  background: var(--paper-deep);
+  border: 1px solid var(--hairline);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.folder-meta {
+  flex: 1;
+  min-width: 0;
+}
+.folder-meta h3 {
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--ink);
+  margin: 0 0 4px;
+}
+.folder-meta p {
+  font-size: 13px;
+  color: var(--ink-faint);
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.folder-arrow {
+  font-size: 16px;
+  color: var(--ink-faint);
+  transition: transform 0.16s ease, color 0.16s ease;
+}
+.folder-card:hover .folder-arrow {
+  color: var(--ink);
+  transform: translateX(3px);
+}
+
+.folder-subbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
 }
 
 /* Org Setup */
@@ -664,6 +1023,8 @@ function deselectAll() {
   white-space: nowrap;
 }
 .row-action {
+  display: inline-block;
+  text-decoration: none;
   background: none;
   border: none;
   font-size: 12.5px;

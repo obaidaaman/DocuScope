@@ -1,14 +1,21 @@
 import uuid
-from typing import Dict, Any, Set, Tuple
-from sqlalchemy import delete, select
+from typing import Dict, Any, List, Set
+from sqlalchemy import delete, select, update
 
 from ...database import AsyncSessionLocal
-from ...models.db_models import ComplianceAudit, ReviewItem, DeliverableSection, DocumentChunk
+from ...models.db_models import (
+    ComplianceAudit,
+    ReviewItem,
+    DeliverableSection,
+    DocumentClaim,
+    Document,
+    ReconciliationRun,
+)
 from ...websocket.manager import ws_manager
-from ..schemas import ReconciliationState
+from ...models.pydantic_models import ReconciliationState
 
 
-# node 5 - save conflicts to review_items, agreements and baseline clauses to deliverable_sections
+# node 5 - save conflicts (with merged options) to review_items, and auto-approved unique + agreed facts to deliverable_sections
 async def persist_results_node(state: ReconciliationState) -> Dict[str, Any]:
     thread_id = state.get("thread_id") or str(uuid.uuid4())
     if state.get("error"):
@@ -17,24 +24,37 @@ async def persist_results_node(state: ReconciliationState) -> Dict[str, Any]:
     verdicts = state.get("verdicts", [])
     doc_ids = state.get("doc_ids", [])
 
-    created_review_items = []
+    created_review_items: List[Dict[str, Any]] = []
     async with AsyncSessionLocal() as session:
         try:
             await session.execute(delete(ReviewItem).where(ReviewItem.run_thread_id == thread_id))
             await session.execute(delete(DeliverableSection).where(DeliverableSection.run_thread_id == thread_id))
             await session.execute(delete(ComplianceAudit).where(ComplianceAudit.run_thread_id == thread_id))
 
-            clustered_keys: Set[Tuple[int, int]] = set()
-            clusters = state.get("clusters", [])
-            for cl in clusters:
-                for p in cl.get("passages", []):
-                    clustered_keys.add((p.get("doc_id"), p.get("chunk_index")))
+            # 1. Capture Step 3's already-approved unique claims BEFORE updating Step 4 agreement claims
+            unique_rows = []
+            if doc_ids:
+                unique_stmt = (
+                    select(DocumentClaim, Document.filename)
+                    .join(Document, DocumentClaim.document_id == Document.id)
+                    .where(
+                        DocumentClaim.document_id.in_(doc_ids),
+                        DocumentClaim.status == "APPROVED",
+                    )
+                    .order_by(DocumentClaim.document_id, DocumentClaim.page_number, DocumentClaim.id)
+                )
+                unique_rows = (await session.execute(unique_stmt)).all()
+
+            # 2. Persist Step 4 Judge verdicts: Conflicts -> ReviewItem (with merged options), Agreements -> DeliverableSection
+            judge_approved_claim_ids: Set[int] = set()
 
             for v in verdicts:
                 status = v.get("status")
                 topic_name = v.get("topic_name", "Untitled Topic")
                 explanation = v.get("explanation", "")
                 evidence = v.get("evidence", [])
+                options = v.get("options", [])
+                claim_ids = v.get("claim_ids", [])
                 severity = v.get("severity", "NONE")
 
                 if status == "CONFLICT":
@@ -44,8 +64,9 @@ async def persist_results_node(state: ReconciliationState) -> Dict[str, Any]:
                         category=topic_name,
                         severity=severity,
                         summary=explanation,
+                        options_json=options,
                         citations_json=evidence,
-                        status="PENDING"
+                        status="PENDING",
                     )
                     session.add(item)
                     await session.flush()
@@ -54,65 +75,57 @@ async def persist_results_node(state: ReconciliationState) -> Dict[str, Any]:
                         "category": item.category,
                         "severity": item.severity,
                         "summary": item.summary,
-                        "citations": item.citations_json,
-                        "status": item.status
+                        "options": item.options_json or [],
+                        "citations": item.citations_json or [],
+                        "status": item.status,
                     })
                 else:
-                    quote_lines = [
-                        e.get("exact_quote").strip()
-                        for e in evidence
-                        if isinstance(e, dict) and e.get("exact_quote")
-                    ]
-                    if quote_lines:
-                        formatted_quotes = "\n\n".join(f'"{q}"' for q in quote_lines)
-                        body = f"**Agreed Term:**\n\n{formatted_quotes}\n\n*{explanation}*"
-                    else:
-                        body = explanation
+                    for cid in claim_ids:
+                        if isinstance(cid, int) and cid > 0:
+                            judge_approved_claim_ids.add(cid)
 
                     section = DeliverableSection(
                         run_thread_id=thread_id,
                         category=topic_name,
                         title=topic_name,
-                        committed_markdown=body,
-                        citations_json=evidence
+                        committed_markdown=explanation,
+                        citations_json=evidence,
                     )
                     session.add(section)
 
-            # include base document uncontested clauses so deliverable is a full report
-            if doc_ids:
-                base_doc_id = doc_ids[0]
-                chunk_stmt = (
-                    select(DocumentChunk)
-                    .where(DocumentChunk.document_id == base_doc_id)
-                    .order_by(DocumentChunk.chunk_index)
+            if judge_approved_claim_ids:
+                await session.execute(
+                    update(DocumentClaim)
+                    .where(DocumentClaim.id.in_(list(judge_approved_claim_ids)))
+                    .values(status="APPROVED")
                 )
-                chunk_res = await session.execute(chunk_stmt)
-                base_chunks = chunk_res.scalars().all()
 
-                for c in base_chunks:
-                    if (base_doc_id, c.chunk_index) in clustered_keys:
-                        continue
-                    text_content = (c.raw_text or "").strip()
-                    if not text_content or len(text_content) < 30:
-                        continue
+            # 3. Persist Step 3 auto-approved unique claims across ALL documents (1..N)
+            for cl, fname in unique_rows:
+                if cl.id in judge_approved_claim_ids:
+                    continue
+                sec_title = cl.section_title or f"{fname} — Page {cl.page_number}"
+                unique_citation = [{
+                    "claim_id": cl.id,
+                    "doc_id": cl.document_id,
+                    "filename": fname,
+                    "page_number": cl.page_number,
+                    "exact_quote": cl.exact_quote,
+                }]
+                section = DeliverableSection(
+                    run_thread_id=thread_id,
+                    category=sec_title,
+                    title=sec_title,
+                    committed_markdown=cl.claim,
+                    citations_json=unique_citation,
+                )
+                session.add(section)
 
-                    first_line = text_content.splitlines()[0][:80].strip()
-                    sec_title = first_line if first_line else f"Section {c.chunk_index + 1}"
-
-                    base_citation = [{
-                        "doc_id": base_doc_id,
-                        "page_number": c.page_number,
-                        "exact_quote": text_content[:150]
-                    }]
-
-                    section = DeliverableSection(
-                        run_thread_id=thread_id,
-                        category=sec_title,
-                        title=sec_title,
-                        committed_markdown=text_content,
-                        citations_json=base_citation
-                    )
-                    session.add(section)
+            run_row = await session.scalar(
+                select(ReconciliationRun).where(ReconciliationRun.thread_id == thread_id)
+            )
+            if run_row:
+                run_row.status = "REVIEW_PENDING"
 
             await session.commit()
 
@@ -129,12 +142,12 @@ async def persist_results_node(state: ReconciliationState) -> Dict[str, Any]:
                     "conflicts_count": conflicts_count,
                     "agreements_count": agreements_count,
                     "review_items": created_review_items,
-                    "verdicts": verdicts
+                    "verdicts": verdicts,
                 })
 
             return {
                 "thread_id": thread_id,
-                "review_items": created_review_items
+                "review_items": created_review_items,
             }
         except Exception as e:
             await session.rollback()
@@ -142,4 +155,3 @@ async def persist_results_node(state: ReconciliationState) -> Dict[str, Any]:
             if thread_id:
                 await ws_manager.broadcast(thread_id, "PIPELINE_ERROR", {"message": error_msg})
             return {"error": error_msg}
-

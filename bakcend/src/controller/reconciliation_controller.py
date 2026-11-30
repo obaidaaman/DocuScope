@@ -1,12 +1,23 @@
+import asyncio
+import os
 import uuid
 import hashlib
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional, Set
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from fastapi.responses import FileResponse, RedirectResponse
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models.db_models import ComplianceAudit, DeliverableSection, Document, ReviewItem
-from ..reconciliation.schemas import (
+from ..models.db_models import (
+    ComplianceAudit,
+    DeliverableSection,
+    Document,
+    DocumentClaim,
+    ReconciliationRun,
+    ReviewItem,
+)
+from ..storage.s3_service import generate_s3_presigned_url
+from ..models.pydantic_models import (
     ComplianceCheckRequest,
     ReconciliationRequest,
     ReconciliationResponse,
@@ -15,6 +26,7 @@ from ..reconciliation.schemas import (
 )
 from ..reconciliation.compliance import check_and_broadcast_compliance
 from ..reconciliation.clusterer import build_topic_clusters
+from ..reconciliation.deliverable_builder import build_final_deliverable, compile_deliverable_markdown
 from ..reconciliation.graph import reconciliation_graph
 from .compliance_controller import (
     get_compliance_audit_controller,
@@ -49,11 +61,33 @@ async def preview_clusters_controller(
         "clusters": [c.model_dump() for c in clusters]
     }
 
+async def upsert_reconciliation_run(
+    db: AsyncSession,
+    thread_id: str,
+    project_id: Optional[int],
+    run_status: str = "RUNNING",
+) -> None:
+    existing = await db.scalar(
+        select(ReconciliationRun).where(ReconciliationRun.thread_id == thread_id)
+    )
+    if existing:
+        existing.status = run_status
+        if project_id is not None:
+            existing.project_id = project_id
+    else:
+        db.add(ReconciliationRun(
+            thread_id=thread_id,
+            project_id=project_id,
+            status=run_status,
+        ))
+    await db.commit()
+
+
 async def run_reconciliation_controller(
     request: ReconciliationRequest,
     db: AsyncSession
 ) -> ReconciliationResponse:
-    stmt = select(Document.id, Document.filename, Document.status).where(Document.id.in_(request.doc_ids))
+    stmt = select(Document.id, Document.filename, Document.status, Document.project_id).where(Document.id.in_(request.doc_ids))
     res = await db.execute(stmt)
     found_docs = res.fetchall()
 
@@ -64,6 +98,8 @@ async def run_reconciliation_controller(
         )
 
     thread_id = request.thread_id or str(uuid.uuid4())
+    project_id = next((d[3] for d in found_docs if d[3] is not None), None)
+    await upsert_reconciliation_run(db, thread_id=thread_id, project_id=project_id, run_status="RUNNING")
 
     initial_state = {
         "thread_id": thread_id,
@@ -121,6 +157,7 @@ async def get_review_items_controller(
             "category": item.category,
             "severity": item.severity,
             "summary": item.summary,
+            "options": item.options_json or [],
             "citations": item.citations_json,
             "status": item.status,
             "resolution_notes": item.resolution_notes,
@@ -140,32 +177,11 @@ async def get_deliverable_sections_controller(
     )
     res = await db.execute(stmt)
     sections = res.scalars().all()
-    return [
-        {
-            "id": s.id,
-            "run_thread_id": s.run_thread_id,
-            "category": s.category,
-            "title": s.title,
-            "committed_markdown": s.committed_markdown,
-            "citations": s.citations_json,
-            "created_at": s.created_at
-        }
-        for s in sections
-    ]
 
-
-# compile all deliverable sections into a single comprehensive report
-async def get_deliverable_report_controller(
-    thread_id: str,
-    db: AsyncSession
-) -> Dict[str, Any]:
-    sections = await get_deliverable_sections_controller(thread_id, db)
-
-    # fetch filenames for all cited doc_ids in one query
     cited_doc_ids = {
         c.get("doc_id")
         for s in sections
-        for c in (s.get("citations") or [])
+        for c in (s.citations_json or [])
         if isinstance(c, dict) and isinstance(c.get("doc_id"), int)
     }
     doc_name_map: Dict[int, str] = {}
@@ -175,38 +191,97 @@ async def get_deliverable_report_controller(
         )
         doc_name_map = {d_id: fname for d_id, fname in doc_res.all()}
 
-    report_lines = [
-        "# Reconciled Deliverable Report",
-        f"*Run Thread ID: `{thread_id}`*\n",
-        "---",
-        "## Table of Contents",
-    ]
-    for idx, s in enumerate(sections, 1):
-        report_lines.append(f"{idx}. [{s['title']}](#section-{idx})")
-    
-    report_lines.append("\n---\n")
-    for idx, s in enumerate(sections, 1):
-        report_lines.append(f"### <a id='section-{idx}'></a>{idx}. {s['title']}")
-        report_lines.append(s["committed_markdown"])
-        
-        cits = s.get("citations") or []
-        if cits:
-            report_lines.append("\n**Citations & Sources:**")
-            for c in cits:
-                quote = c.get("exact_quote", "")
-                page = c.get("page_number", "")
-                doc_id = c.get("doc_id")
-                doc_label = doc_name_map.get(doc_id, f"Doc #{doc_id}")
-                c["filename"] = doc_label
-                report_lines.append(f"- *{doc_label}, Page {page}:* \"{quote}\"")
-        report_lines.append("\n---\n")
+    out = []
+    for s in sections:
+        cits = []
+        for c in (s.citations_json or []):
+            if isinstance(c, dict):
+                c_copy = dict(c)
+                if not c_copy.get("filename") and c_copy.get("doc_id") in doc_name_map:
+                    c_copy["filename"] = doc_name_map[c_copy["doc_id"]]
+                cits.append(c_copy)
+        out.append({
+            "id": s.id,
+            "run_thread_id": s.run_thread_id,
+            "category": s.category,
+            "title": s.title,
+            "committed_markdown": s.committed_markdown,
+            "citations": cits,
+            "created_at": s.created_at,
+        })
+    return out
 
-    full_markdown = "\n".join(report_lines)
+
+async def build_final_deliverable_controller(
+    thread_id: str,
+    db: AsyncSession,
+    force_rebuild: bool = False,
+) -> Dict[str, Any]:
+    try:
+        return await build_final_deliverable(thread_id=thread_id, db=db, force_rebuild=force_rebuild)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+
+
+async def download_report_pdf_controller(
+    thread_id: str,
+    db: AsyncSession,
+    inline: bool = True,
+):
+    run_row = await db.scalar(
+        select(ReconciliationRun).where(ReconciliationRun.thread_id == thread_id)
+    )
+    if not run_row or run_row.status != "COMPLETED":
+        # Attempt to build on the fly if conflicts are resolved
+        await build_final_deliverable_controller(thread_id=thread_id, db=db, force_rebuild=False)
+        run_row = await db.scalar(
+            select(ReconciliationRun).where(ReconciliationRun.thread_id == thread_id)
+        )
+
+    if not run_row:
+        raise HTTPException(status_code=404, detail="Deliverable report not found for this thread.")
+
+    filename = run_row.report_filename or f"Deliverable_{thread_id}.pdf"
+    if run_row.report_s3_key:
+        signed_url = await asyncio.to_thread(
+            generate_s3_presigned_url,
+            run_row.report_s3_key,
+            filename,
+            inline,
+        )
+        if signed_url:
+            return RedirectResponse(url=signed_url, status_code=307)
+
+    if run_row.report_local_path and os.path.exists(run_row.report_local_path):
+        disposition = "inline" if inline else "attachment"
+        return FileResponse(
+            path=run_row.report_local_path,
+            media_type="application/pdf",
+            filename=filename,
+            content_disposition_type=disposition,
+        )
+
+    raise HTTPException(status_code=404, detail="Deliverable PDF file could not be found.")
+
+
+# compile all deliverable sections into a single comprehensive report
+async def get_deliverable_report_controller(
+    thread_id: str,
+    db: AsyncSession
+) -> Dict[str, Any]:
+    sections = await get_deliverable_sections_controller(thread_id, db)
+    doc_name_map = {
+        c["doc_id"]: c["filename"]
+        for s in sections
+        for c in (s.get("citations") or [])
+        if isinstance(c, dict) and c.get("doc_id") and c.get("filename")
+    }
+    full_markdown = compile_deliverable_markdown("Final Reconciled Deliverable", sections, doc_name_map)
     return {
         "thread_id": thread_id,
         "total_sections": len(sections),
         "report_markdown": full_markdown,
-        "sections": sections
+        "sections": sections,
     }
 
 
@@ -268,7 +343,7 @@ async def _resolve_compliance_review_item(
         )
 
 
-# handle phase 1 reconciliation conflict resolution and update deliverable section
+# handle phase 1 reconciliation conflict resolution, sync document_claims.status, and update deliverable_sections
 async def _resolve_initial_conflict_item(
     thread_id: str,
     item: ReviewItem,
@@ -281,51 +356,149 @@ async def _resolve_initial_conflict_item(
             detail="Approve-as-is is only available for compliance review items."
         )
 
+    options_list = getattr(item, "options_json", None) or []
+    citations_list = getattr(item, "citations_json", None) or []
+
+    # Collect every claim_id participating in this conflict across all options/citations
+    all_conflict_claim_ids: Set[int] = set()
+    for opt in options_list:
+        if isinstance(opt, dict):
+            for cid in (opt.get("claim_ids") or []):
+                if isinstance(cid, int) and cid > 0:
+                    all_conflict_claim_ids.add(cid)
+            for cit in (opt.get("citations") or []):
+                cid = cit.get("claim_id") if isinstance(cit, dict) else None
+                if isinstance(cid, int) and cid > 0:
+                    all_conflict_claim_ids.add(cid)
+    for cit in citations_list:
+        cid = cit.get("claim_id") if isinstance(cit, dict) else None
+        if isinstance(cid, int) and cid > 0:
+            all_conflict_claim_ids.add(cid)
+
     section_title = item.category
-    matching_citations = []
+    matching_citations: List[Dict[str, Any]] = []
     committed_text = ""
 
-    # 1. APPROVE_DOC: Dynamically extract adopted document's verbatim clause & filter citations
-    if res_action.action == "APPROVE_DOC" and res_action.chosen_doc_id:
-        chosen_doc = await db.get(Document, res_action.chosen_doc_id)
-        doc_name = chosen_doc.filename if chosen_doc else f"Doc #{res_action.chosen_doc_id}"
+    # 1. APPROVE_DOC: Adopt 1 winning option/doc (winner claims -> APPROVED, all other options -> REJECTED)
+    if res_action.action == "APPROVE_DOC" and (res_action.chosen_option_id or res_action.chosen_doc_id):
+        chosen_opt_id = getattr(res_action, "chosen_option_id", None)
+        winning_opt = None
 
-        # Keep only the citations from the winning approved document
-        matching_citations = [
-            c for c in (item.citations_json or [])
-            if c.get("doc_id") == res_action.chosen_doc_id
-        ]
+        if options_list:
+            if chosen_opt_id:
+                winning_opt = next(
+                    (o for o in options_list if isinstance(o, dict) and o.get("option_id") == chosen_opt_id),
+                    None,
+                )
+            if winning_opt is None and res_action.chosen_doc_id:
+                winning_opt = next(
+                    (
+                        o for o in options_list
+                        if isinstance(o, dict)
+                        and any(
+                            isinstance(c, dict) and c.get("doc_id") == res_action.chosen_doc_id
+                            for c in (o.get("citations") or [])
+                        )
+                    ),
+                    None,
+                )
 
-        if matching_citations:
-            quotes_text = "\n\n".join([f'"{c.get("exact_quote")}"' for c in matching_citations if c.get("exact_quote")])
-            committed_text = f"**Adopted Term from {doc_name}:**\n\n{quotes_text}"
+        winning_claim_ids: Set[int] = set()
+
+        if winning_opt is not None:
+            for cid in (winning_opt.get("claim_ids") or []):
+                if isinstance(cid, int) and cid > 0:
+                    winning_claim_ids.add(cid)
+            matching_citations = list(winning_opt.get("citations") or [])
+            for cit in matching_citations:
+                cid = cit.get("claim_id") if isinstance(cit, dict) else None
+                if isinstance(cid, int) and cid > 0:
+                    winning_claim_ids.add(cid)
+
+            doc_labels = list(dict.fromkeys(
+                (c.get("filename") or f"Doc #{c.get('doc_id')}")
+                for c in matching_citations
+                if isinstance(c, dict)
+            ))
+            adopted_label = ", ".join(doc_labels) if doc_labels else (chosen_opt_id or "Selected Option")
+            committed_text = (winning_opt.get("option_label") or "").strip()
+            if not committed_text and matching_citations:
+                quotes_text = "\n\n".join(
+                    f'"{c.get("exact_quote")}"' for c in matching_citations if c.get("exact_quote")
+                )
+                committed_text = f"**Adopted Term from {adopted_label}:**\n\n{quotes_text}"
+            item.resolution_notes = f"Action: APPROVE_DOC | Adopted: {adopted_label}"
         else:
-            committed_text = f"**Adopted Term from {doc_name}**"
+            chosen_doc = await db.get(Document, res_action.chosen_doc_id) if res_action.chosen_doc_id else None
+            doc_name = chosen_doc.filename if chosen_doc else f"Doc #{res_action.chosen_doc_id}"
+            matching_citations = [
+                c for c in citations_list
+                if isinstance(c, dict) and c.get("doc_id") == res_action.chosen_doc_id
+            ]
+            for cit in matching_citations:
+                cid = cit.get("claim_id")
+                if isinstance(cid, int) and cid > 0:
+                    winning_claim_ids.add(cid)
 
-        item.resolution_notes = f"Action: APPROVE_DOC | Adopted: {doc_name}"
+            if matching_citations:
+                quotes_text = "\n\n".join(
+                    f'"{c.get("exact_quote")}"' for c in matching_citations if c.get("exact_quote")
+                )
+                committed_text = f"**Adopted Term from {doc_name}:**\n\n{quotes_text}"
+            else:
+                committed_text = f"**Adopted Term from {doc_name}**"
+            item.resolution_notes = f"Action: APPROVE_DOC | Adopted: {doc_name}"
+
+        losing_claim_ids = all_conflict_claim_ids - winning_claim_ids
+        if winning_claim_ids:
+            await db.execute(
+                update(DocumentClaim)
+                .where(DocumentClaim.id.in_(list(winning_claim_ids)))
+                .values(status="APPROVED")
+            )
+        if losing_claim_ids:
+            await db.execute(
+                update(DocumentClaim)
+                .where(DocumentClaim.id.in_(list(losing_claim_ids)))
+                .values(status="REJECTED")
+            )
 
     # 2. CUSTOM_RESOLUTION: Analyst provided explicit negotiated clause
     elif res_action.action == "CUSTOM_RESOLUTION" and res_action.custom_text:
+        if all_conflict_claim_ids:
+            await db.execute(
+                update(DocumentClaim)
+                .where(DocumentClaim.id.in_(list(all_conflict_claim_ids)))
+                .values(status="REJECTED")
+            )
         committed_text = f"**Analyst Negotiated Resolution:**\n\n{res_action.custom_text}"
         matching_citations = []
         item.resolution_notes = f"Action: CUSTOM_RESOLUTION | {res_action.custom_text}"
 
-    # 3. REJECT: Explicit rejection note with audit trail (no silent deletion)
+    # 3. REJECT: All options/claims in this conflict are marked REJECTED and omitted from deliverable
     elif res_action.action == "REJECT":
-        section_title = f"{item.category} (Rejected)"
-        committed_text = (
-            f"**Clause Rejected / Omitted:**\n\n"
-            f"The contradictory terms for *{item.category}* across documents were explicitly "
-            f"rejected during legal review and are excluded from the reconciled agreement."
+        if all_conflict_claim_ids:
+            await db.execute(
+                update(DocumentClaim)
+                .where(DocumentClaim.id.in_(list(all_conflict_claim_ids)))
+                .values(status="REJECTED")
+            )
+        await db.execute(
+            delete(DeliverableSection).where(
+                DeliverableSection.run_thread_id == thread_id,
+                DeliverableSection.category == item.category,
+            )
         )
-        matching_citations = []
-        item.resolution_notes = "Action: REJECT"
+        item.resolution_notes = "Action: REJECT | Excluded from Deliverable"
+        return
 
     else:
-        committed_text = item.summary
-        matching_citations = item.citations_json or []
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select a winning option/document to adopt or reject the conflict."
+        )
 
-    # Idempotent: Update existing DeliverableSection or insert a new one
+    # Idempotent: Update existing DeliverableSection or insert a new one for approved conflict winner
     stmt = select(DeliverableSection).where(
         DeliverableSection.run_thread_id == thread_id,
         DeliverableSection.category == item.category

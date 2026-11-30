@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useWorkspaceStore } from '../stores/workspace'
+import { apiUrl } from '../api/client'
 import NewProjectModal from '../components/NewProjectModal.vue'
 import DocumentChunksModal from '../components/DocumentChunksModal.vue'
 import CustomResolutionModal from '../components/CustomResolutionModal.vue'
@@ -21,10 +22,6 @@ const inspectedDocName = ref('')
 const showCustomModal = ref(false)
 const selectedReviewItem = ref(null)
 const reportCopied = ref(false)
-const sourceTruthDocId = ref('')
-const selectedSourceTruthDocument = computed(() =>
-  workspace.currentDocs.find(doc => String(doc.id) === sourceTruthDocId.value)
-)
 
 const isPipelineBusy = computed(() =>
   workspace.livePipelineActive || workspace.isReconciling || workspace.isPreviewing
@@ -69,18 +66,28 @@ watch(activeTab, async (newTab) => {
   if (newTab === 'review' && workspace.activeThreadId) {
     await workspace.fetchReviewItems(workspace.activeThreadId)
   } else if (newTab === 'deliverable' && workspace.activeThreadId) {
-    await workspace.fetchDeliverables(workspace.activeThreadId)
+    await ensureFinalDeliverableReady()
   }
 })
 
-watch(
-  () => workspace.complianceAudit,
-  (audit) => {
-    sourceTruthDocId.value = audit?.source_truth_doc_id
-      ? String(audit.source_truth_doc_id)
-      : ''
+async function ensureFinalDeliverableReady() {
+  if (!workspace.activeThreadId) return
+  await workspace.fetchReviewItems(workspace.activeThreadId)
+  const secs = await workspace.fetchDeliverables(workspace.activeThreadId)
+  if (
+    workspace.pendingConflictCount === 0
+    && secs
+    && secs.length > 0
+    && secs.some(s => s.category !== 'ORGANIZED_SECTION')
+    && !workspace.isBuildingDeliverable
+  ) {
+    try {
+      await workspace.buildFinalDeliverable(false)
+    } catch {
+      // handled in store
+    }
   }
-)
+}
 
 function startPolling() {
   if (pollTimer) clearInterval(pollTimer)
@@ -163,6 +170,22 @@ async function onRunReconciliation() {
 }
 
 // 4. Conflict Resolution
+function formatOptionDocs(opt) {
+  const cits = opt?.citations || []
+  const labels = [...new Set(cits.map(c => c.filename || `Doc ${c.doc_id}`))]
+  return labels.join(', ')
+}
+
+async function resolveAdoptOption(item, opt) {
+  try {
+    const primaryDocId = opt?.citations?.[0]?.doc_id ?? null
+    await workspace.resolveConflict(item.id, 'APPROVE_DOC', primaryDocId, null, opt.option_id)
+    returnToDeliverableWhenReviewsComplete()
+  } catch {
+    // handled
+  }
+}
+
 async function resolveAdoptDoc(item, docId) {
   try {
     await workspace.resolveConflict(item.id, 'APPROVE_DOC', docId)
@@ -190,32 +213,11 @@ async function resolveCompliance(item, action) {
   }
 }
 
-async function finalizeUltimateDeliverable() {
-  try {
-    await workspace.finalizeDeliverable()
-  } catch {
-    // handled in store
-  }
-}
-
-async function startSourceTruthComparison() {
-  if (!sourceTruthDocId.value) return
-  try {
-    const result = await workspace.startComplianceCheck(sourceTruthDocId.value)
-    if (result.pending_compliance_reviews > 0) activeTab.value = 'review'
-  } catch {
-    // handled in store
-  }
-}
-
-async function onSourceTruthDocumentSelected() {
-  if (selectedSourceTruthDocument.value?.status === 'FAILED') {
-    await workspace.retryDocument(selectedSourceTruthDocument.value.id)
-  }
-}
-
 function returnToDeliverableWhenReviewsComplete() {
-  if (workspace.pendingReviewCount === 0) activeTab.value = 'deliverable'
+  if (workspace.pendingConflictCount === 0) {
+    activeTab.value = 'deliverable'
+    ensureFinalDeliverableReady()
+  }
 }
 
 function openCustomResolution(item) {
@@ -228,42 +230,63 @@ async function handleCustomResolution({ reviewItemId, action, customText }) {
   returnToDeliverableWhenReviewsComplete()
 }
 
-// 5. Deliverables & Full Report Export
+// 5. Step 6 Deliverables & Full Report Export (Markdown + Copy + Print/PDF)
+const canExportDeliverable = computed(() =>
+  workspace.deliverables.length > 0
+  && workspace.pendingConflictCount === 0
+  && !workspace.isBuildingDeliverable
+)
+
+const deliverableTitle = computed(() =>
+  workspace.deliverableReport?.document_title || 'Final Reconciled Deliverable'
+)
+
+const deliverableSummary = computed(() =>
+  workspace.deliverableReport?.executive_summary || ''
+)
+
+function parseDeliverableLines(md) {
+  return (md || '')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(Boolean)
+    .map(l => l.replace(/^[-*]\s+/, ''))
+}
+
 const compiledReportMarkdown = computed(() => {
   if (!workspace.deliverables.length) return ''
+  if (workspace.deliverableReport?.report_markdown) {
+    return workspace.deliverableReport.report_markdown
+  }
   const lines = []
-  lines.push(
-    workspace.complianceAudit?.finalized
-      ? '# SuperDocs Ultimate Final Deliverable'
-      : '# SuperDocs Reconciled Deliverable Draft'
-  )
-  lines.push(`**Run Thread ID:** \`${workspace.activeThreadId || 'N/A'}\``)
+  lines.push(`# ${deliverableTitle.value}`)
   lines.push(`**Project:** ${workspace.currentProject?.name || 'Untitled'}`)
   lines.push(`**Generated:** ${new Date().toLocaleString()}`)
   lines.push(`---\n`)
 
-  if (workspace.complianceAudit?.finalized) {
-    lines.push(`## Compliance Review Sign-off\n`)
-    lines.push(`**Status:** ${workspace.complianceAudit.status}`)
-    lines.push(`**Source of Truth:** ${workspace.complianceAudit.source_of_truth}`)
-    lines.push(`**Sections Checked:** ${workspace.complianceAudit.checked_sections}`)
-    lines.push(`\n`)
-  }
-
-  lines.push(`## Reconciled Contractual Terms\n`)
   for (const s of workspace.deliverables) {
-    lines.push(`### ${s.title || s.category}`)
+    lines.push(`## ${s.title || s.category}\n`)
     lines.push(s.committed_markdown)
-    if (s.citations && s.citations.length) {
-      lines.push(`\n> **Verified Grounded Citations:**`)
-      for (const c of s.citations) {
-        lines.push(`> * \`[Doc ${c.doc_id} | Page ${c.page_number}]\`: "${c.exact_quote}"`)
-      }
-    }
     lines.push(`\n`)
   }
   return lines.join('\n')
 })
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function formatLineWithCitationBadges(line) {
+  const escaped = escapeHtml(line)
+  return escaped.replace(
+    /\[([^\]]+?,\s*Page\s*\d+[^\]]*)\]/g,
+    '<span class="cit-inline-pill">[$1]</span>'
+  )
+}
 
 function copyReport() {
   if (!compiledReportMarkdown.value) return
@@ -278,10 +301,94 @@ function downloadReport() {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.setAttribute('href', url)
-  link.setAttribute('download', `Reconciliation_Report_${workspace.activeThreadId || 'deliverable'}.md`)
+  link.setAttribute('download', `Final_Deliverable_${workspace.activeThreadId || 'report'}.md`)
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
+}
+
+function exportPdfReport() {
+  if (!workspace.deliverables.length) return
+  if (workspace.activeThreadId) {
+    window.open(apiUrl(`/reconciliation/${workspace.activeThreadId}/report-pdf?inline=false`), '_blank')
+    return
+  }
+  const win = window.open('', '_blank', 'width=920,height=980')
+  if (!win) return
+
+  const sectionsHtml = workspace.deliverables.map((s) => {
+    const itemsHtml = parseDeliverableLines(s.committed_markdown)
+      .map(line => `<li>${formatLineWithCitationBadges(line)}</li>`)
+      .join('')
+    return `<section class="pdf-sec">
+      <h2>${escapeHtml(s.title || s.category)}</h2>
+      <ul>${itemsHtml}</ul>
+    </section>`
+  }).join('')
+
+  const summaryHtml = deliverableSummary.value
+    ? `<p class="exec-summary">${escapeHtml(deliverableSummary.value)}</p>`
+    : ''
+
+  win.document.write(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(deliverableTitle.value)}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      color: #09090B;
+      max-width: 780px;
+      margin: 40px auto;
+      padding: 0 28px;
+      line-height: 1.6;
+    }
+    h1 { font-size: 24px; margin: 0 0 6px; letter-spacing: -0.02em; }
+    .meta { font-size: 12px; color: #52525B; margin-bottom: 18px; }
+    .exec-summary {
+      background: #FAFAFA;
+      border-left: 3px solid #09090B;
+      padding: 12px 16px;
+      font-size: 13.5px;
+      margin: 16px 0 24px;
+    }
+    hr { border: none; border-top: 1px solid #E4E4E7; margin: 20px 0 28px; }
+    .pdf-sec { margin-bottom: 24px; page-break-inside: avoid; }
+    h2 { font-size: 16px; margin: 0 0 10px; border-bottom: 1px solid #F4F4F5; padding-bottom: 6px; }
+    ul { margin: 0; padding-left: 20px; }
+    li { font-size: 13.5px; margin-bottom: 8px; }
+    .cit-inline-pill {
+      display: inline-block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      background: #F4F4F5;
+      border: 1px solid #E4E4E7;
+      border-radius: 4px;
+      padding: 1px 6px;
+      margin-left: 4px;
+      color: #18181B;
+    }
+    @media print {
+      body { margin: 16px auto; }
+    }
+  </style>
+</head>
+<body>
+  <h1>${escapeHtml(deliverableTitle.value)}</h1>
+  <div class="meta">
+    Project: <strong>${escapeHtml(workspace.currentProject?.name || 'SuperDocs')}</strong> ·
+    Generated: ${escapeHtml(new Date().toLocaleString())}
+  </div>
+  ${summaryHtml}
+  <hr />
+  ${sectionsHtml}
+</body>
+</html>`)
+  win.document.close()
+  win.focus()
+  setTimeout(() => { win.print() }, 250)
 }
 </script>
 
@@ -587,13 +694,33 @@ function downloadReport() {
             <!-- Explanation -->
             <p class="conflict-summary">{{ item.summary }}</p>
 
-            <!-- Evidence Citations Grid -->
-            <div class="citations-container" v-if="item.citations && item.citations.length">
+            <!-- Competing Options (Step 4 Merged Options) or Fallback Evidence Grid -->
+            <div class="citations-container" v-if="item.options && item.options.length">
+              <span class="label faint">Competing Options ({{ item.options.length }} Choices)</span>
+              <div class="citations-grid">
+                <div v-for="(opt, oidx) in item.options" :key="opt.option_id || oidx" class="cit-box">
+                  <div class="cit-head">
+                    <span class="cit-doc">Option {{ oidx + 1 }} · {{ formatOptionDocs(opt) }}</span>
+                  </div>
+                  <p style="font-size: 13px; font-weight: 600; margin: 6px 0;">{{ opt.option_label }}</p>
+                  <blockquote
+                    v-for="(cit, cidx) in opt.citations"
+                    :key="cidx"
+                    class="cit-quote"
+                    style="margin-top: 6px;"
+                  >
+                    <small style="display: block; opacity: 0.7;">{{ cit.filename || ('Doc ' + cit.doc_id) }} · Page {{ cit.page_number }}</small>
+                    “{{ cit.exact_quote }}”
+                  </blockquote>
+                </div>
+              </div>
+            </div>
+            <div class="citations-container" v-else-if="item.citations && item.citations.length">
               <span class="label faint">Grounded Evidence per Document</span>
               <div class="citations-grid">
                 <div v-for="(cit, cidx) in item.citations" :key="cidx" class="cit-box">
                   <div class="cit-head">
-                    <span class="cit-doc">Doc {{ cit.doc_id }}</span>
+                    <span class="cit-doc">{{ cit.filename || ('Doc ' + cit.doc_id) }}</span>
                     <span class="cit-page">Page {{ cit.page_number }}</span>
                   </div>
                   <blockquote class="cit-quote">“{{ cit.exact_quote }}”</blockquote>
@@ -629,6 +756,24 @@ function downloadReport() {
                       Reject Section
                     </button>
                   </template>
+                  <template v-else-if="item.options && item.options.length">
+                    <button
+                      v-for="(opt, oidx) in item.options"
+                      :key="opt.option_id || ('opt-' + oidx)"
+                      class="btn btn-outline sm"
+                      :disabled="workspace.isResolving"
+                      @click="resolveAdoptOption(item, opt)"
+                    >
+                      Adopt Option {{ oidx + 1 }} ({{ formatOptionDocs(opt) }})
+                    </button>
+                    <button
+                      class="btn btn-outline sm alert"
+                      :disabled="workspace.isResolving"
+                      @click="resolveReject(item)"
+                    >
+                      Skip / Reject All
+                    </button>
+                  </template>
                   <template v-else>
                     <button
                       v-for="docId in [...new Set((item.citations || []).map(c => c.doc_id))]"
@@ -640,18 +785,11 @@ function downloadReport() {
                       Adopt Doc {{ docId }} Terms
                     </button>
                     <button
-                      class="btn btn-outline sm"
-                      :disabled="workspace.isResolving"
-                      @click="openCustomResolution(item)"
-                    >
-                      Custom Resolution…
-                    </button>
-                    <button
                       class="btn btn-outline sm alert"
                       :disabled="workspace.isResolving"
                       @click="resolveReject(item)"
                     >
-                      Reject Claim
+                      Skip / Reject All
                     </button>
                   </template>
                 </div>
@@ -666,35 +804,64 @@ function downloadReport() {
       </section>
 
       <!-- ========================================================================= -->
-      <!-- TAB 4: Grounded Deliverable Register & Report -->
+      <!-- TAB 4: Step 6 — Final AI-Organized Deliverable & Export -->
       <!-- ========================================================================= -->
       <section v-if="activeTab === 'deliverable'" class="tab-content">
         <div class="content-header deliverable-header">
           <div>
-            <span class="label faint">Pipeline Stage 04</span>
-            <h2>{{ workspace.complianceAudit?.finalized ? 'Ultimate Final Deliverable' : 'Deliverable Draft' }}</h2>
+            <span class="label faint">Stage 06 · Final Deliverable</span>
+            <h2>{{ deliverableTitle }}</h2>
             <p class="soft">
-              Synthesized report combining source agreements and human-reviewed decisions.
-              {{ workspace.complianceAudit?.finalized ? 'This version passed the compliance review gate and is finalized.' : 'Complete compliance review and finalize before exporting the ultimate deliverable.' }}
+              {{
+                deliverableSummary
+                || 'Built strictly from Approved facts (unique facts, multi-document agreements, and your selected conflict winners) with [Document Name, Page X] citations.'
+              }}
             </p>
           </div>
           <div class="deliverable-actions">
-            <button class="btn btn-outline sm" :disabled="!workspace.complianceAudit?.finalized" @click="copyReport">
-              {{ reportCopied ? '✓ Copied Markdown' : 'Copy Report MD' }}
+            <button
+              class="btn btn-outline sm"
+              :disabled="!canExportDeliverable"
+              @click="copyReport"
+            >
+              {{ reportCopied ? '✓ Copied Markdown' : 'Copy Markdown' }}
             </button>
-            <button class="btn btn-ink sm" :disabled="!workspace.complianceAudit?.finalized" @click="downloadReport">
-              Download Report (.md)
+            <button
+              class="btn btn-outline sm"
+              :disabled="!canExportDeliverable"
+              @click="downloadReport"
+            >
+              Download (.md)
+            </button>
+            <button
+              class="btn btn-ink sm"
+              :disabled="!canExportDeliverable"
+              @click="exportPdfReport"
+            >
+              Export PDF
             </button>
           </div>
         </div>
 
-        <div v-if="!workspace.deliverables.length" class="empty-state frame">
-          <p class="h3">No Committed Deliverables Yet</p>
-          <small>Run reconciliation and resolve any conflicts to compile the final deliverable register.</small>
+        <div v-if="workspace.pendingConflictCount > 0" class="empty-state frame">
+          <p class="h3">{{ workspace.pendingConflictCount }} Conflict(s) Still Pending</p>
+          <small>Resolve all conflicts in the Review Gate before building and exporting the final deliverable.</small>
+          <button class="btn btn-ink sm" style="margin-top: 14px" @click="activeTab = 'review'">
+            Open Review Gate →
+          </button>
+        </div>
+
+        <div v-else-if="workspace.isBuildingDeliverable" class="empty-state frame">
+          <p class="h3">Organizing Final Deliverable…</p>
+          <small>Pulling approved facts, excluding rejected claims, and attaching [Document Name, Page X] citations.</small>
+        </div>
+
+        <div v-else-if="!workspace.deliverables.length" class="empty-state frame">
+          <p class="h3">No Approved Deliverables Yet</p>
+          <small>Upload and reconcile documents to generate the final deliverable.</small>
         </div>
 
         <div v-else class="deliverables-stack">
-          <!-- Committed Clauses Cards -->
           <article
             v-for="s in workspace.deliverables"
             :key="s.id"
@@ -702,170 +869,32 @@ function downloadReport() {
           >
             <div class="deliv-head">
               <div>
-                <span class="label gold">Committed Clause</span>
+                <span class="label gold">Approved Section</span>
                 <h3>{{ s.title || s.category }}</h3>
               </div>
-              <span class="deliv-date">{{ new Date(s.created_at).toLocaleDateString() }}</span>
+              <span class="deliv-date" v-if="s.created_at">{{ new Date(s.created_at).toLocaleDateString() }}</span>
             </div>
 
             <div class="deliv-text">
-              <p>{{ s.committed_markdown }}</p>
+              <ul style="margin: 0; padding-left: 18px; display: grid; gap: 8px;">
+                <li
+                  v-for="(line, lidx) in parseDeliverableLines(s.committed_markdown)"
+                  :key="lidx"
+                  v-html="formatLineWithCitationBadges(line)"
+                ></li>
+              </ul>
             </div>
 
             <div class="deliv-citations" v-if="s.citations && s.citations.length">
-              <span class="label faint">Grounding Citations:</span>
+              <span class="label faint">Verified Source Quotes:</span>
               <div class="citations-row">
                 <div v-for="(c, cidx) in s.citations" :key="cidx" class="deliv-cit-chip">
-                  <code>[Doc {{ c.doc_id }} | Page {{ c.page_number }}]</code>
+                  <code>[{{ c.filename || ('Doc ' + c.doc_id) }}, Page {{ c.page_number }}]</code>
                   <span>“{{ c.exact_quote }}”</span>
                 </div>
               </div>
             </div>
           </article>
-        </div>
-
-        <div v-if="workspace.deliverables.length" class="source-truth-selector frame">
-          <div>
-            <span class="label faint">Next: Source-of-Truth Review</span>
-            <h3>Select the authoritative document</h3>
-            <p class="soft">
-              Compare this draft with one parsed project document. Any differences return to the Human Review Gate before finalization.
-            </p>
-          </div>
-          <div class="field">
-            <label for="source-truth-document">Source of truth</label>
-            <select
-              id="source-truth-document"
-              v-model="sourceTruthDocId"
-              class="input"
-              :disabled="workspace.isCheckingCompliance || workspace.pendingReviewCount > 0"
-              @change="onSourceTruthDocumentSelected"
-            >
-              <option value="" disabled>Select a project document</option>
-              <option v-for="doc in workspace.currentDocs" :key="doc.id" :value="String(doc.id)">
-                {{ doc.filename }} ({{ doc.status }})
-              </option>
-            </select>
-          </div>
-          <p
-            v-if="selectedSourceTruthDocument && selectedSourceTruthDocument.status !== 'PARSED'"
-            class="warning-text"
-          >
-            {{
-              selectedSourceTruthDocument.status === 'FAILED'
-                ? 'Parsing failed. A retry has been queued; comparison will be available when parsing succeeds.'
-                : `This document is ${selectedSourceTruthDocument.status.toLowerCase()}. It must finish parsing before comparison.`
-            }}
-          </p>
-          <p v-else-if="selectedSourceTruthDocument" class="success-text">
-            Source document is parsed and ready to compare.
-          </p>
-          <p v-if="workspace.pendingReviewCount" class="warning-text">
-            Resolve all {{ workspace.pendingReviewCount }} pending review item(s) before starting or changing the source-of-truth comparison.
-          </p>
-          <button
-            class="btn btn-ink"
-            :disabled="
-              selectedSourceTruthDocument?.status !== 'PARSED'
-              || workspace.pendingReviewCount > 0
-              || workspace.isCheckingCompliance
-            "
-            @click="startSourceTruthComparison"
-          >
-            {{ workspace.isCheckingCompliance ? 'Comparing Deliverable…' : 'Compare Deliverable' }}
-          </button>
-        </div>
-
-        <div v-if="workspace.complianceAudit && workspace.complianceAudit.status !== 'NOT_RUN'" class="compliance-audit frame">
-          <div class="compliance-summary">
-            <div>
-              <span class="label faint">Audit Status</span>
-              <h3>{{ workspace.complianceAudit.status }}</h3>
-            </div>
-            <div>
-              <span class="label faint">Source of Truth</span>
-              <p>{{ workspace.complianceAudit.source_of_truth }}</p>
-            </div>
-            <div>
-              <span class="label faint">Sections Checked</span>
-              <p>{{ workspace.complianceAudit.checked_sections ?? 0 }}</p>
-            </div>
-            <div v-if="workspace.complianceAudit.pending_conflicts">
-              <span class="label faint">Pending Conflicts</span>
-              <p>{{ workspace.complianceAudit.pending_conflicts }}</p>
-            </div>
-          </div>
-
-          <div v-if="workspace.complianceAudit.status === 'PENDING_REVIEW'" class="warning-text">
-            Resolve all conflicts before the deliverable can receive a final compliance status.
-          </div>
-          <div v-else-if="workspace.complianceAudit.status === 'NOT_READY'" class="warning-text">
-            There are no committed sections to check yet.
-          </div>
-          <div
-            v-if="workspace.complianceAudit.pending_compliance_reviews"
-            class="warning-text"
-          >
-            {{ workspace.complianceAudit.pending_compliance_reviews }} compliance finding(s) need analyst review before finalization.
-            <button class="btn-link" @click="activeTab = 'review'">Open Human Review Gate</button>
-          </div>
-
-          <article
-            v-for="check in workspace.complianceAudit.checks"
-            :key="check.rule_id"
-            class="compliance-rule"
-          >
-            <div class="compliance-rule-header">
-              <h3>{{ check.requirement }}</h3>
-              <span :class="['compliance-result', check.status.toLowerCase()]">{{ check.status }}</span>
-            </div>
-            <ul v-if="check.findings.length">
-              <li v-for="(finding, index) in check.findings" :key="index">
-                <strong>{{ finding.section }}</strong>
-                <span v-if="finding.doc_id"> — Doc {{ finding.doc_id }}, page {{ finding.page_number }}:</span>
-                {{ finding.message || finding.explanation }}
-                <ul v-if="finding.unsupported_claims?.length">
-                  <li v-for="(claim, claimIndex) in finding.unsupported_claims" :key="claimIndex">
-                    {{ claim }}
-                  </li>
-                </ul>
-              </li>
-            </ul>
-            <p
-              v-if="!check.findings.length && !check.section_results?.length"
-              class="success-text"
-            >
-              No findings.
-            </p>
-            <ul v-if="check.section_results?.length">
-              <li v-for="(result, index) in check.section_results" :key="index">
-                <strong>{{ result.section }}</strong> — {{ result.status }}:
-                {{ result.explanation }}
-                <ul v-if="result.unsupported_claims.length">
-                  <li v-for="(claim, claimIndex) in result.unsupported_claims" :key="claimIndex">
-                    {{ claim }}
-                  </li>
-                </ul>
-              </li>
-            </ul>
-          </article>
-          <div class="finalize-deliverable">
-            <p v-if="workspace.complianceAudit.finalized" class="success-text">
-              Ultimate final deliverable is finalized and ready to export.
-            </p>
-            <button
-              v-else-if="['COMPLIANT', 'HUMAN_APPROVED'].includes(workspace.complianceAudit.status)"
-              class="btn btn-ink"
-              :disabled="
-                workspace.isFinalizingDeliverable
-                || workspace.pendingReviewCount > 0
-                || !['COMPLIANT', 'HUMAN_APPROVED'].includes(workspace.complianceAudit.status)
-              "
-              @click="finalizeUltimateDeliverable"
-            >
-              {{ workspace.isFinalizingDeliverable ? 'Finalizing…' : 'Finalize Ultimate Deliverable' }}
-            </button>
-          </div>
         </div>
       </section>
     </main>
@@ -1822,6 +1851,18 @@ function downloadReport() {
 .compliance-result.fail { background: var(--danger-soft); color: var(--danger); }
 .compliance-result.needs_review { background: var(--paper-deep); color: var(--ink); }
 .compliance-result.not_applicable { background: var(--paper-deep); color: var(--ink-soft); }
+
+:deep(.cit-inline-pill) {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: var(--paper-deep);
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  padding: 1px 6px;
+  margin-left: 5px;
+  color: var(--ink);
+}
 
 @media (max-width: 860px) {
   .studio-shell { grid-template-columns: 1fr; }

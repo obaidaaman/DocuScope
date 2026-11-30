@@ -7,7 +7,7 @@ from .graph import reconciliation_graph, ReconciliationState
 async def execute_live_pipeline_workflow(
     thread_id: str,
     doc_paths: List[Dict[str, Any]],  # [{"doc_id": 1, "file_path": "...", "filename": "..."}]
-    similarity_threshold: float = 0.45
+    similarity_threshold: float = 0.65
 ):
     """
     Real-Time WebSocket Orchestration Pipeline powered by LangGraph:

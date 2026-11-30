@@ -1,3 +1,4 @@
+import asyncio
 import os
 import shutil
 import hashlib
@@ -12,8 +13,9 @@ from sqlalchemy import select
 
 from ..database import get_db, AsyncSessionLocal
 from ..models.db_models import Project, Document
+from ..storage.s3_service import upload_file_to_s3, sanitize_s3_filename
 from ..websocket.manager import ws_manager
-from ..reconciliation.schemas import (
+from ..models.pydantic_models import (
     ComplianceCheckRequest,
     ReconciliationRequest,
     ReconciliationResponse,
@@ -25,6 +27,9 @@ from ..controller.reconciliation_controller import (
     get_review_items_controller,
     get_deliverable_sections_controller,
     get_deliverable_report_controller,
+    build_final_deliverable_controller,
+    download_report_pdf_controller,
+    upsert_reconciliation_run,
     resolve_review_items_controller
 )
 from ..controller.compliance_controller import (
@@ -78,7 +83,7 @@ async def websocket_reconciliation_stream(websocket: WebSocket, thread_id: str):
 async def start_live_pipeline(
     background_tasks: BackgroundTasks,
     project_id: int = Form(...),
-    similarity_threshold: float = Form(0.45),
+    similarity_threshold: float = Form(0.65),
     files: List[UploadFile] = File(...),
     db: AsyncSession = Depends(get_db)
 ) -> Dict[str, Any]:
@@ -128,8 +133,13 @@ async def start_live_pipeline(
                 os.remove(temp_path)
             if existing_doc.project_id is None:
                 existing_doc.project_id = project_id
-                await db.commit()
-                await db.refresh(existing_doc)
+            if not existing_doc.s3_key and os.path.exists(existing_doc.storage_path):
+                s3_key = f"projects/{project_id}/documents/{existing_doc.id}_{sanitize_s3_filename(file.filename)}"
+                uploaded = await asyncio.to_thread(upload_file_to_s3, existing_doc.storage_path, s3_key)
+                if uploaded:
+                    existing_doc.s3_key = uploaded
+            await db.commit()
+            await db.refresh(existing_doc)
 
             doc_items.append({
                 "doc_id": existing_doc.id,
@@ -150,6 +160,13 @@ async def start_live_pipeline(
         await db.commit()
         await db.refresh(new_doc)
 
+        s3_key = f"projects/{project_id}/documents/{new_doc.id}_{sanitize_s3_filename(file.filename)}"
+        uploaded_key = await asyncio.to_thread(upload_file_to_s3, final_path, s3_key)
+        if uploaded_key:
+            new_doc.s3_key = uploaded_key
+            await db.commit()
+            await db.refresh(new_doc)
+
         doc_items.append({
             "doc_id": new_doc.id,
             "file_path": final_path,
@@ -161,6 +178,8 @@ async def start_live_pipeline(
             status_code=400,
             detail=f"At least 2 valid PDF documents are required for reconciliation. Found {len(doc_items)}."
         )
+
+    await upsert_reconciliation_run(db, thread_id=thread_id, project_id=project_id, run_status="RUNNING")
 
   
     background_tasks.add_task(
@@ -195,6 +214,9 @@ async def start_live_from_existing_docs(
         raise HTTPException(status_code=400, detail="At least 2 valid documents must be provided.")
 
     thread_id = request.thread_id or f"thread_{uuid.uuid4().hex[:8]}"
+    project_id = next((d.project_id for d in docs if d.project_id is not None), None)
+    await upsert_reconciliation_run(db, thread_id=thread_id, project_id=project_id, run_status="RUNNING")
+
     doc_items = [
         {"doc_id": d.id, "file_path": d.storage_path, "filename": d.filename}
         for d in docs
@@ -250,6 +272,24 @@ async def get_deliverable_report(
     db: AsyncSession = Depends(get_db)
 ) -> Dict[str, Any]:
     return await get_deliverable_report_controller(thread_id=thread_id, db=db)
+
+
+@router.post("/{thread_id}/build-deliverable")
+async def build_deliverable_endpoint(
+    thread_id: str,
+    force: bool = False,
+    db: AsyncSession = Depends(get_db)
+) -> Dict[str, Any]:
+    return await build_final_deliverable_controller(thread_id=thread_id, db=db, force_rebuild=force)
+
+
+@router.get("/{thread_id}/report-pdf")
+async def download_deliverable_pdf_endpoint(
+    thread_id: str,
+    inline: bool = True,
+    db: AsyncSession = Depends(get_db)
+):
+    return await download_report_pdf_controller(thread_id=thread_id, db=db, inline=inline)
 
 
 @router.get("/{thread_id}/compliance")

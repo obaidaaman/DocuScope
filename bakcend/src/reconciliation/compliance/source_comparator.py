@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Mapping, Sequence
 from langchain_openai import ChatOpenAI
 from sqlalchemy import text
 
-from .schemas import BatchComplianceVerdict
+from ...models.pydantic_models import BatchComplianceVerdict
 
 compliance_judge = ChatOpenAI(
     model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),

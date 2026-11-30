@@ -24,6 +24,39 @@ async def lifespan(app: FastAPI):
             "ADD COLUMN IF NOT EXISTS source_truth_doc_id INTEGER "
             "REFERENCES documents(id) ON DELETE SET NULL"
         ))
+        await conn.execute(text(
+            "UPDATE document_chunks SET tables_html = '[]'::jsonb WHERE tables_html IS NULL"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE document_chunks "
+            "ALTER COLUMN tables_html SET DEFAULT '[]'::jsonb, "
+            "ALTER COLUMN tables_html SET NOT NULL"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE document_chunks "
+            "ADD COLUMN IF NOT EXISTS image_facts JSONB NOT NULL DEFAULT '[]'::jsonb"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS doc_type VARCHAR(255)"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS execution_status TEXT"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS governance_summary TEXT"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE document_claims "
+            "ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'PENDING'"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE review_items "
+            "ADD COLUMN IF NOT EXISTS options_json JSONB"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE documents "
+            "ADD COLUMN IF NOT EXISTS s3_key VARCHAR(500)"
+        ))
     yield
     await engine.dispose()
 

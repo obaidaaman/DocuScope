@@ -3,7 +3,7 @@ from typing import Dict, Any
 from ...database import AsyncSessionLocal
 from ...websocket.manager import ws_manager
 from ..clusterer import build_topic_clusters
-from ..schemas import ReconciliationState
+from ...models.pydantic_models import ReconciliationState
 
 
 # node 3 - group claims into topic clusters
@@ -13,7 +13,7 @@ async def build_topic_clusters_node(state: ReconciliationState) -> Dict[str, Any
         return {"clusters": []}
 
     doc_ids = state.get("doc_ids", [])
-    threshold = state.get("similarity_threshold", 0.45)
+    threshold = state.get("similarity_threshold", 0.65)
     max_pairs = state.get("max_pairs", 500)
     raw_extractions = state.get("doc_extractions")
 
@@ -38,12 +38,6 @@ async def build_topic_clusters_node(state: ReconciliationState) -> Dict[str, Any
                 max_pairs=max_pairs,
                 doc_extractions=raw_extractions
             )
-
-            if not clusters:
-                error_msg = "No overlapping topic clusters could be formed between these documents."
-                if thread_id:
-                    await ws_manager.broadcast(thread_id, "PIPELINE_ERROR", {"message": error_msg})
-                return {"clusters": [], "error": error_msg}
 
             if thread_id:
                 topic_names = [c.topic_hint for c in clusters if c.topic_hint]

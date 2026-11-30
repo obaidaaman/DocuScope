@@ -3,7 +3,7 @@ from typing import Dict, Any
 from ...database import AsyncSessionLocal
 from ...websocket.manager import ws_manager
 from ..clusterer import extract_all_document_claims
-from ..schemas import ReconciliationState
+from ...models.pydantic_models import ReconciliationState
 
 
 # node 2 - extract doc profile and claims per chunk in parallel

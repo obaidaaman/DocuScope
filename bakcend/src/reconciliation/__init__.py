@@ -1,4 +1,4 @@
-from .schemas import (
+from ..models.pydantic_models import (
     EvidenceItem,
     JudgeVerdict,
     Passage,

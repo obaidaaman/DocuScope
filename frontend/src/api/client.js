@@ -5,6 +5,12 @@ const api = axios.create({
   withCredentials: true,
 })
 
+export function apiUrl(path) {
+  const base = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '')
+  const rel = String(path || '').startsWith('/') ? path : `/${path}`
+  return `${base}${rel}`
+}
+
 export function errorMessage(err) {
   const d = err?.response?.data?.detail
   if (typeof d === 'string') return d

@@ -7,7 +7,8 @@ from ..controller import (
     upload_documents_controller,
     get_document_status_controller,
     get_document_chunks_controller,
-    retry_document_controller
+    retry_document_controller,
+    download_document_controller,
 )
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -56,4 +57,17 @@ async def retry_document(
         document_id=document_id,
         background_tasks=background_tasks,
         db=db
+    )
+
+
+@router.get("/{document_id}/download")
+async def download_document(
+    document_id: int,
+    inline: bool = True,
+    db: AsyncSession = Depends(get_db)
+):
+    return await download_document_controller(
+        document_id=document_id,
+        db=db,
+        inline=inline,
     )

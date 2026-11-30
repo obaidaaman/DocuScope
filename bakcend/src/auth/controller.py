@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 
 from ..models.db_models import Organization, User, RefreshToken
-from .schemas import Register, Login
+from ..models.pydantic_models import Register, Login
 
 SECRET_KEY = os.getenv("SECRET_KEY", "superdocs-secret-key-change-in-production")
 ALGORITHM = "HS256"

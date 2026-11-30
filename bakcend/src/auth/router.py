@@ -4,7 +4,7 @@ from typing import Dict, Any
 
 from ..database import get_db
 from ..models.db_models import User
-from .schemas import Register, Login, UserResponse
+from ..models.pydantic_models import Register, Login, UserResponse
 from .dependencies import get_current_user
 from .controller import (
     register_controller,

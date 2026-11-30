@@ -1,6 +1,6 @@
 from langgraph.graph import StateGraph, START, END
 
-from .schemas import ReconciliationState
+from ..models.pydantic_models import ReconciliationState
 from .nodes import (
     ingest_documents_node,
     extract_claims_node,

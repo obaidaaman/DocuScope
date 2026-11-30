@@ -83,10 +83,17 @@ async def run_compliance_audit(
                     DocumentChunk.document_id,
                     DocumentChunk.page_number,
                     DocumentChunk.raw_text,
+                    DocumentChunk.tables_html,
+                    DocumentChunk.image_facts,
                 ).where(DocumentChunk.document_id.in_(cited_doc_ids))
             )
-            for doc_id, page_number, raw_text in chunk_result.all():
-                source_pages.setdefault((doc_id, page_number), []).append(raw_text)
+            for doc_id, page_number, raw_text, tables_html, image_facts in chunk_result.all():
+                combined_page = "\n".join(filter(None, [
+                    raw_text,
+                    "\n".join(tables_html) if isinstance(tables_html, list) else "",
+                    "\n".join(image_facts) if isinstance(image_facts, list) else "",
+                ]))
+                source_pages.setdefault((doc_id, page_number), []).append(combined_page)
 
         audit_result = evaluate_demo_compliance(
             thread_id=thread_id,
