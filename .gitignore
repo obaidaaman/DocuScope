@@ -45,4 +45,8 @@ htmlcov/
 *.swp
 *.swo
 
-# Local runtime storage & uploads
+# Local runtime storage & uploads (anchored so bakcend/src/storage/ Python code is NEVER ignored)
+/storage/
+/bakcend/storage/
+/backend/storage/
+!bakcend/src/storage/
