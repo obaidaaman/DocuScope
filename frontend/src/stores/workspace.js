@@ -1,6 +1,6 @@
 import { ref, computed } from 'vue'
 import { defineStore } from 'pinia'
-import api, { errorMessage } from '../api/client'
+import api, { errorMessage, wsUrl } from '../api/client'
 
 export const useWorkspaceStore = defineStore('workspace', () => {
   const projects = ref([])
@@ -414,13 +414,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       activeSocket = null
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const wsUrl = `${protocol}//${window.location.host}/reconciliation/ws/${threadId}`
+    const socketEndpoint = wsUrl(`/reconciliation/ws/${threadId}`)
 
-    console.log('🔌 Connecting to WebSocket:', wsUrl)
+    console.log('🔌 Connecting to WebSocket:', socketEndpoint)
     let ws = null
     try {
-      ws = new WebSocket(wsUrl)
+      ws = new WebSocket(socketEndpoint)
       activeSocket = ws
     } catch (e) {
       console.warn('Direct WebSocket initialization failed:', e)

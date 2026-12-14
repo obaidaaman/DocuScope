@@ -16,6 +16,14 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 REFRESH_TOKEN_EXPIRE_DAYS = 15
 
+# Render automatically injects RENDER=true; cross-site HTTPS cookies require SameSite=None + Secure
+_IS_HTTPS_PROD = bool(
+    os.getenv("RENDER")
+    or os.getenv("COOKIE_SECURE", "").lower() in ("true", "1", "yes")
+)
+_COOKIE_SECURE = _IS_HTTPS_PROD
+_COOKIE_SAMESITE = "none" if _IS_HTTPS_PROD else "lax"
+
 def get_utc_now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -111,16 +119,16 @@ async def login_controller(data: Login, db: AsyncSession, response: Response) ->
         key="access_token",
         value=access_token,
         httponly=True,
-        secure=False,
-        samesite="lax",
+        secure=_COOKIE_SECURE,
+        samesite=_COOKIE_SAMESITE,
         max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60
     )
     response.set_cookie(
         key="refresh_token",
         value=refresh_token,
         httponly=True,
-        secure=False,
-        samesite="lax",
+        secure=_COOKIE_SECURE,
+        samesite=_COOKIE_SAMESITE,
         max_age=REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60
     )
 
@@ -187,16 +195,16 @@ async def refresh_access_token_controller(request: Request, response: Response, 
         key="access_token",
         value=new_access_token,
         httponly=True,
-        secure=False,
-        samesite="lax",
+        secure=_COOKIE_SECURE,
+        samesite=_COOKIE_SAMESITE,
         max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60
     )
     response.set_cookie(
         key="refresh_token",
         value=new_refresh_token,
         httponly=True,
-        secure=False,
-        samesite="lax",
+        secure=_COOKIE_SECURE,
+        samesite=_COOKIE_SAMESITE,
         max_age=REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60
     )
 
@@ -261,7 +269,13 @@ async def revoke_refresh_token_controller(request: Request, response: Response, 
 
     # Clear both cookies with matching flags so browsers reliably delete them
     for key in ("access_token", "refresh_token"):
-        response.delete_cookie(key=key, path="/", httponly=True, samesite="lax")
+        response.delete_cookie(
+            key=key,
+            path="/",
+            httponly=True,
+            secure=_COOKIE_SECURE,
+            samesite=_COOKIE_SAMESITE,
+        )
         response.delete_cookie(key=key, path="/")
 
     return {"success": True, "message": "Logged out successfully"}

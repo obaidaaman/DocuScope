@@ -1,6 +1,6 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
-import api from '../api/client'
+import api, { setStoredAccessToken } from '../api/client'
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref(null)
@@ -10,7 +10,10 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const { data } = await api.get('/auth/me')
       user.value = data
-    } catch {
+    } catch (err) {
+      if (err?.response?.status === 401) {
+        setStoredAccessToken('')
+      }
       user.value = null
     } finally {
       ready.value = true
@@ -20,6 +23,9 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function login(email, password) {
     const { data } = await api.post('/auth/login', { email, password })
+    if (data?.access_token) {
+      setStoredAccessToken(data.access_token)
+    }
     user.value = data.user
     ready.value = true
   }
@@ -39,7 +45,12 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function logout() {
-    try { await api.post('/auth/logout') } finally { user.value = null }
+    try {
+      await api.post('/auth/logout')
+    } finally {
+      setStoredAccessToken('')
+      user.value = null
+    }
   }
 
   return { user, ready, fetchMe, login, register, logout, createOrganization }
