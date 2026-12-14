@@ -1,3 +1,4 @@
+import os
 from fastapi import FastAPI
 from contextlib import asynccontextmanager
 from sqlalchemy import text
@@ -99,9 +100,13 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+_raw_cors = (os.getenv("CORS_ORIGINS") or "").strip()
+_explicit_origins = [o.strip().rstrip("/") for o in _raw_cors.split(",") if o.strip() and o.strip() != "*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_explicit_origins,
+    allow_origin_regex=None if _explicit_origins else r"https?://.*",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
