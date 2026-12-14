@@ -88,10 +88,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         activeThreadId.value = ''
       }
       deliverableReport.value = null
+      complianceAudit.value = null
       reviewItems.value = []
       deliverables.value = []
-      // auto select parsed docs by default if available
-      const parsed = data.documents?.filter(d => d.status === 'PARSED') || []
+      // auto select non-rulebook parsed docs by default if available
+      const parsed = data.documents?.filter(d => d.status === 'PARSED' && d.doc_type !== 'RULEBOOK') || []
       selectedDocIds.value = parsed.map(d => d.id)
     } catch (err) {
       actionError.value = errorMessage(err)
@@ -261,6 +262,45 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  async function fetchComplianceAudit(threadId = null) {
+    const tid = threadId || activeThreadId.value
+    if (!tid) return null
+    try {
+      const { data } = await api.get(`/reconciliation/${tid}/compliance`)
+      complianceAudit.value = data
+      return data
+    } catch {
+      return null
+    }
+  }
+
+  async function uploadRulebookAndCheck(file) {
+    if (!activeThreadId.value || !file) return null
+    isCheckingCompliance.value = true
+    actionError.value = ''
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      if (currentProjectId.value) {
+        formData.append('project_id', String(currentProjectId.value))
+      }
+      const { data } = await api.post(
+        `/reconciliation/${activeThreadId.value}/upload-rulebook`,
+        formData,
+        { headers: { 'Content-Type': 'multipart/form-data' } }
+      )
+      complianceAudit.value = data
+      await fetchReviewItems(activeThreadId.value)
+      await refreshCurrentProject()
+      return data
+    } catch (err) {
+      actionError.value = errorMessage(err)
+      throw new Error(errorMessage(err))
+    } finally {
+      isCheckingCompliance.value = false
+    }
+  }
+
   async function startComplianceCheck(sourceTruthDocId) {
     if (!activeThreadId.value) return
     isCheckingCompliance.value = true
@@ -327,6 +367,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       // re-sync review items and deliverables
       await fetchReviewItems(activeThreadId.value)
       await fetchDeliverables(activeThreadId.value)
+      await refreshCurrentProject()
       if (data.compliance_audit) {
         complianceAudit.value = data.compliance_audit
       }
@@ -596,6 +637,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     fetchReviewItems,
     fetchDeliverables,
     buildFinalDeliverable,
+    fetchComplianceAudit,
+    uploadRulebookAndCheck,
     startComplianceCheck,
     finalizeDeliverable,
     resolveConflict,

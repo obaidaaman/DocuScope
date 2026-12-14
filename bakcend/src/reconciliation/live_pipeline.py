@@ -36,16 +36,16 @@ async def execute_live_pipeline_workflow(
     try:
         final_state = await reconciliation_graph.ainvoke(initial_state)
         if final_state.get("error"):
-            print(f"❌ [LangGraph Pipeline Finished With Error] Thread: {thread_id} | Error: {final_state['error']}")
+            print(f"Pipeline Error Thread: {thread_id} | Error: {final_state['error']}")
             await ws_manager.broadcast(thread_id, "PIPELINE_ERROR", {
                 "message": final_state["error"]
             })
         else:
             verdicts_count = len(final_state.get("verdicts", []))
             review_count = len(final_state.get("review_items", []))
-            print(f"✅ [LangGraph Pipeline Succeeded] Thread: {thread_id} | Verdicts: {verdicts_count} | Conflicts: {review_count}")
+            print(f"Pipeline Success Thread: {thread_id} | Verdicts: {verdicts_count} | Conflicts: {review_count}")
     except Exception as e:
-        print(f"❌ [LangGraph Pipeline Exception] Thread {thread_id}: {e}")
+        print(f"Pipeline Error Thread: {thread_id}: {e}")
         await ws_manager.broadcast(thread_id, "PIPELINE_ERROR", {
             "message": str(e)
         })

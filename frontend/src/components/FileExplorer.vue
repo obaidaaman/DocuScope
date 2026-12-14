@@ -178,7 +178,9 @@ function toggleDocSelection(docId) {
 }
 
 function selectAllParsed() {
-  workspace.selectedDocIds = workspace.parsedDocs.map(d => d.id)
+  workspace.selectedDocIds = workspace.parsedDocs
+    .filter(d => d.doc_type !== 'RULEBOOK')
+    .map(d => d.id)
 }
 
 function deselectAll() {
@@ -336,7 +338,10 @@ function deselectAll() {
           </thead>
           <tbody>
             <tr v-for="doc in filteredDocs" :key="doc.id">
-              <td class="doc-name-cell">{{ doc.filename }}</td>
+              <td class="doc-name-cell">
+                <span>{{ doc.filename }}</span>
+                <span v-if="doc.doc_type === 'RULEBOOK'" class="rulebook-badge">Rulebook</span>
+              </td>
               <td>
                 <span class="steps-chip">
                   {{ doc.s3_key ? 'Supabase S3' : 'Stored' }}
@@ -607,7 +612,10 @@ function deselectAll() {
                   @change="toggleDocSelection(doc.id)"
                 />
               </td>
-              <td class="doc-name-cell">{{ doc.filename }}</td>
+              <td class="doc-name-cell">
+                <span>{{ doc.filename }}</span>
+                <span v-if="doc.doc_type === 'RULEBOOK'" class="rulebook-badge">Rulebook</span>
+              </td>
               <td>
                 <span class="steps-chip">
                   <span>Parse</span>
@@ -1059,5 +1067,21 @@ function deselectAll() {
 .muted {
   color: var(--ink-faint);
   font-size: 13.5px;
+}
+
+.rulebook-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: var(--ink);
+  color: var(--surface);
+  vertical-align: middle;
 }
 </style>

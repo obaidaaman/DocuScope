@@ -57,6 +57,36 @@ async def lifespan(app: FastAPI):
             "ALTER TABLE documents "
             "ADD COLUMN IF NOT EXISTS s3_key VARCHAR(500)"
         ))
+        # Backfill any pre-existing run_thread_id values before enforcing FK constraints
+        await conn.execute(text(
+            "INSERT INTO reconciliation_runs (thread_id, status) "
+            "SELECT DISTINCT run_thread_id, 'REVIEW_PENDING' FROM ("
+            "  SELECT run_thread_id FROM review_items "
+            "  UNION SELECT run_thread_id FROM deliverable_sections "
+            "  UNION SELECT run_thread_id FROM compliance_audits"
+            ") AS existing_threads "
+            "WHERE run_thread_id IS NOT NULL "
+            "ON CONFLICT (thread_id) DO NOTHING"
+        ))
+        await conn.execute(text(
+            "DO $$ BEGIN "
+            "IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_review_items_run_thread_id') THEN "
+            "  ALTER TABLE review_items "
+            "  ADD CONSTRAINT fk_review_items_run_thread_id "
+            "  FOREIGN KEY (run_thread_id) REFERENCES reconciliation_runs(thread_id) ON DELETE CASCADE; "
+            "END IF; "
+            "IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_deliverable_sections_run_thread_id') THEN "
+            "  ALTER TABLE deliverable_sections "
+            "  ADD CONSTRAINT fk_deliverable_sections_run_thread_id "
+            "  FOREIGN KEY (run_thread_id) REFERENCES reconciliation_runs(thread_id) ON DELETE CASCADE; "
+            "END IF; "
+            "IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_compliance_audits_run_thread_id') THEN "
+            "  ALTER TABLE compliance_audits "
+            "  ADD CONSTRAINT fk_compliance_audits_run_thread_id "
+            "  FOREIGN KEY (run_thread_id) REFERENCES reconciliation_runs(thread_id) ON DELETE CASCADE; "
+            "END IF; "
+            "END $$;"
+        ))
     yield
     await engine.dispose()
 

@@ -2,32 +2,30 @@ import asyncio
 import os
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set
-from langchain_openai import ChatOpenAI
-from sqlalchemy import delete, func, select
+from typing import Any, Dict, List, Optional, Set, Tuple
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from dotenv import load_dotenv
 
 from ..models.db_models import (
     DeliverableSection,
     Document,
+    DocumentChunk,
     DocumentClaim,
     Project,
     ReconciliationRun,
     ReviewItem,
 )
+from ..models.llm_provider import DELIVERABLE_MODEL, deliverable_organizer_llm
 from ..models.pydantic_models import OrganizedDeliverableOutput
 from ..storage.pdf_generator import render_deliverable_pdf_bytes
 from ..storage.s3_service import sanitize_s3_filename, upload_bytes_to_s3
-
-load_dotenv()
+from .deliverable_media import (
+    resolve_exact_images_for_claims,
+    slice_approved_tables_for_claims,
+)
 
 REPORTS_DIR = os.path.join(os.getcwd(), "storage", "reports")
 os.makedirs(REPORTS_DIR, exist_ok=True)
-
-DELIVERABLE_MODEL = os.getenv("OPENAI_DELIVERABLE_MODEL") or os.getenv("OPENAI_EXTRACTOR_MODEL", "gpt-4o-mini")
-_deliverable_base = ChatOpenAI(model=DELIVERABLE_MODEL, temperature=0)
-deliverable_organizer_llm = _deliverable_base.with_structured_output(OrganizedDeliverableOutput)
 
 ORGANIZED_CATEGORY_TAG = "ORGANIZED_SECTION"
 
@@ -55,6 +53,25 @@ def _strip_trailing_citation_brackets(text: str) -> str:
     return cleaned
 
 
+def _table_to_gfm(tbl: Dict[str, Any]) -> str:
+    headers = tbl.get("headers") or []
+    rows = tbl.get("rows") or []
+    if not headers and not rows:
+        return ""
+    num_cols = max([len(headers)] + [len(r) for r in rows] + [1])
+    hdr = headers if headers else [f"Column {i + 1}" for i in range(num_cols)]
+    md_lines = [
+        "| " + " | ".join(str(c).replace("|", "\\|") for c in hdr) + " |",
+        "| " + " | ".join("---" for _ in hdr) + " |",
+    ]
+    for r in rows:
+        padded = list(r) + [""] * (num_cols - len(r))
+        md_lines.append("| " + " | ".join(str(c).replace("|", "\\|") for c in padded) + " |")
+    if tbl.get("badge"):
+        md_lines.append(f"*Source: {tbl['badge']}*")
+    return "\n".join(md_lines)
+
+
 def compile_deliverable_markdown(
     title: str,
     sections: List[Dict[str, Any]],
@@ -69,19 +86,36 @@ def compile_deliverable_markdown(
     for s in sections:
         sec_title = s.get("title") or s.get("category") or "Section"
         lines.append(f"## {sec_title}\n")
-        body = (s.get("committed_markdown") or "").strip()
+        body = (
+            s.get("display_markdown")
+            if "display_markdown" in s
+            else s.get("committed_markdown")
+        )
+        body = (body or "").strip()
         cits = s.get("citations") or []
 
-        # If this section hasn't had inline `[Document Name, Page X]` badges embedded yet, append them
-        if s.get("category") != ORGANIZED_CATEGORY_TAG and cits:
-            badge = format_citation_badge(cits, doc_name_map)
-            lines.append(f"- {body} {badge}".strip())
-        else:
-            for c in cits:
-                if isinstance(c, dict) and not c.get("filename") and c.get("doc_id") in doc_name_map:
-                    c["filename"] = doc_name_map[c["doc_id"]]
-            lines.append(body)
-        lines.append("")
+        if body:
+            if s.get("category") != ORGANIZED_CATEGORY_TAG and cits:
+                badge = format_citation_badge(cits, doc_name_map)
+                lines.append(f"- {body} {badge}".strip())
+            else:
+                for c in cits:
+                    if isinstance(c, dict) and not c.get("filename") and c.get("doc_id") in doc_name_map:
+                        c["filename"] = doc_name_map[c["doc_id"]]
+                lines.append(body)
+            lines.append("")
+
+        for tbl in (s.get("exact_tables") or []):
+            gfm = _table_to_gfm(tbl)
+            if gfm:
+                lines.append(gfm)
+                lines.append("")
+
+        for img in (s.get("exact_images") or []):
+            lines.append(f"![Figure {img.get('badge', '')}]({img.get('image_url', '')})")
+            if img.get("badge"):
+                lines.append(f"*Source: {img['badge']}*")
+            lines.append("")
 
     return "\n".join(lines).strip() + "\n"
 
@@ -180,7 +214,7 @@ async def build_final_deliverable(
     pending_conflicts = await db.scalar(
         select(func.count(ReviewItem.id)).where(
             ReviewItem.run_thread_id == thread_id,
-            ReviewItem.item_type == "CONFLICT",
+            ReviewItem.item_type.in_(["CONFLICT", "COMPLIANCE"]),
             ReviewItem.status == "PENDING",
         )
     )
@@ -220,6 +254,100 @@ async def build_final_deliverable(
         ).all()
         doc_name_map = {d_id: fname for d_id, fname in doc_rows}
 
+    # Load referenced `document_claims` to filter out REJECTED claims and identify TABLE / IMAGE claims
+    referenced_claim_ids: Set[int] = {
+        c.get("claim_id")
+        for s in sec_rows
+        for c in (s.citations_json or [])
+        if isinstance(c, dict) and isinstance(c.get("claim_id"), int)
+    }
+    rejected_claim_ids: Set[int] = set()
+    active_claims_by_id: Dict[int, Any] = {}
+    chunks_by_doc_page: Dict[Tuple[int, int], DocumentChunk] = {}
+
+    if referenced_claim_ids:
+        claim_rows = (
+            await db.execute(
+                select(DocumentClaim).where(DocumentClaim.id.in_(referenced_claim_ids))
+            )
+        ).scalars().all()
+        for r in claim_rows:
+            if isinstance(r, int):
+                rejected_claim_ids.add(r)
+            elif getattr(r, "status", None) == "REJECTED":
+                rejected_claim_ids.add(r.id)
+            else:
+                active_claims_by_id[r.id] = r
+
+    media_doc_pages = {
+        (cl.document_id, cl.page_number)
+        for cl in active_claims_by_id.values()
+        if getattr(cl, "source_type", "TEXT") in ("TABLE", "IMAGE")
+    }
+    if media_doc_pages:
+        pair_filters = [
+            and_(DocumentChunk.document_id == d_id, DocumentChunk.page_number == p_num)
+            for d_id, p_num in media_doc_pages
+        ]
+        chunk_rows = (
+            await db.execute(select(DocumentChunk).where(or_(*pair_filters)))
+        ).scalars().all()
+        chunks_by_doc_page = {(c.document_id, c.page_number): c for c in chunk_rows}
+
+    def _attach_media_to_section_dict(s_dict: Dict[str, Any]) -> None:
+        t_claims: List[Dict[str, Any]] = []
+        i_claims: List[Dict[str, Any]] = []
+        for c in (s_dict.get("citations") or []):
+            if not isinstance(c, dict):
+                continue
+            cl_obj = active_claims_by_id.get(c.get("claim_id"))
+            if cl_obj is None:
+                continue
+            c["source_type"] = cl_obj.source_type
+            entry = {
+                "claim_id": cl_obj.id,
+                "doc_id": cl_obj.document_id,
+                "page_number": cl_obj.page_number,
+                "claim": cl_obj.claim,
+                "exact_quote": cl_obj.exact_quote,
+            }
+            if cl_obj.source_type == "TABLE":
+                t_claims.append(entry)
+            elif cl_obj.source_type == "IMAGE":
+                i_claims.append(entry)
+        exact_tables, _ = slice_approved_tables_for_claims(t_claims, chunks_by_doc_page, doc_name_map)
+        exact_images, _ = resolve_exact_images_for_claims(i_claims, chunks_by_doc_page, doc_name_map)
+        s_dict["exact_tables"] = exact_tables
+        s_dict["exact_images"] = exact_images
+        s_dict["display_markdown"] = s_dict.get("committed_markdown") or ""
+
+    # Pre-check which TABLE / IMAGE claim_ids resolve to exact tables or images
+    all_t_claims = [
+        {
+            "claim_id": cl.id,
+            "doc_id": cl.document_id,
+            "page_number": cl.page_number,
+            "claim": cl.claim,
+            "exact_quote": cl.exact_quote,
+        }
+        for cl in active_claims_by_id.values()
+        if getattr(cl, "source_type", "TEXT") == "TABLE"
+    ]
+    all_i_claims = [
+        {
+            "claim_id": cl.id,
+            "doc_id": cl.document_id,
+            "page_number": cl.page_number,
+            "claim": cl.claim,
+            "exact_quote": cl.exact_quote,
+        }
+        for cl in active_claims_by_id.values()
+        if getattr(cl, "source_type", "TEXT") == "IMAGE"
+    ]
+    _, resolved_table_cids = slice_approved_tables_for_claims(all_t_claims, chunks_by_doc_page, doc_name_map)
+    _, resolved_image_cids = resolve_exact_images_for_claims(all_i_claims, chunks_by_doc_page, doc_name_map)
+    exact_media_cids = resolved_table_cids | resolved_image_cids
+
     # Return cached organized deliverable immediately if already built
     already_organized = all(s.category == ORGANIZED_CATEGORY_TAG for s in sec_rows)
     if already_organized and not force_rebuild:
@@ -235,6 +363,8 @@ async def build_final_deliverable(
             }
             for s in sec_rows
         ]
+        for s_dict in out_sections:
+            _attach_media_to_section_dict(s_dict)
         full_md = compile_deliverable_markdown("Final Reconciled Deliverable", out_sections, doc_name_map)
         pdf_meta = await _persist_deliverable_pdf_and_complete_run(
             thread_id=thread_id,
@@ -255,25 +385,6 @@ async def build_final_deliverable(
             **pdf_meta,
         }
 
-    # Cross-check `document_claims` so ZERO `REJECTED` claims can ever enter Step 6
-    referenced_claim_ids: Set[int] = {
-        c.get("claim_id")
-        for s in sec_rows
-        for c in (s.citations_json or [])
-        if isinstance(c, dict) and isinstance(c.get("claim_id"), int)
-    }
-    rejected_claim_ids: Set[int] = set()
-    if referenced_claim_ids:
-        rej_rows = (
-            await db.execute(
-                select(DocumentClaim.id).where(
-                    DocumentClaim.id.in_(referenced_claim_ids),
-                    DocumentClaim.status == "REJECTED",
-                )
-            )
-        ).scalars().all()
-        rejected_claim_ids = set(rej_rows)
-
     approved_facts: Dict[int, Dict[str, Any]] = {}
     fact_idx = 1
     for s in sec_rows:
@@ -290,11 +401,16 @@ async def build_final_deliverable(
             continue
 
         badge = format_citation_badge(raw_cits, doc_name_map)
+        fact_cids = [
+            c.get("claim_id") for c in raw_cits if isinstance(c.get("claim_id"), int)
+        ]
+        is_exact_media_only = bool(fact_cids) and all(cid in exact_media_cids for cid in fact_cids)
         approved_facts[fact_idx] = {
             "topic": s.title or s.category or "Approved Fact",
             "text": body,
             "citations": raw_cits,
             "badge": badge,
+            "is_exact_media_only": is_exact_media_only,
         }
         fact_idx += 1
 
@@ -335,23 +451,29 @@ YOUR INSTRUCTIONS:
     for sec in (organized.sections if organized else []):
         bullet_lines: List[str] = []
         sec_citations: List[Dict[str, Any]] = []
+        has_any_item = False
 
         for item in (sec.items or []):
             valid_fids = [fid for fid in dict.fromkeys(item.fact_ids or []) if fid in approved_facts and fid not in used_fids]
             if not valid_fids:
                 continue
             used_fids.update(valid_fids)
+            has_any_item = True
 
             merged_cits: List[Dict[str, Any]] = []
             for fid in valid_fids:
                 merged_cits.extend(approved_facts[fid]["citations"])
+            sec_citations.extend(merged_cits)
+
+            # Omit prose summary bullet when all underlying facts render in exact TABLE / IMAGE form
+            if all(approved_facts[fid]["is_exact_media_only"] for fid in valid_fids):
+                continue
 
             badge = format_citation_badge(merged_cits, doc_name_map)
             clean_stmt = _strip_trailing_citation_brackets(item.text) or approved_facts[valid_fids[0]]["text"]
             bullet_lines.append(f"- {clean_stmt} {badge}".strip())
-            sec_citations.extend(merged_cits)
 
-        if bullet_lines:
+        if has_any_item:
             built_sections_data.append({
                 "title": (sec.section_title or "Reconciled Terms").strip(),
                 "committed_markdown": "\n".join(bullet_lines),
@@ -365,9 +487,10 @@ YOUR INSTRUCTIONS:
         extra_cits: List[Dict[str, Any]] = []
         for fid in leftover_fids:
             f = approved_facts[fid]
-            stmt = _strip_trailing_citation_brackets(f["text"])
-            extra_lines.append(f"- {stmt} {f['badge']}".strip())
             extra_cits.extend(f["citations"])
+            if not f["is_exact_media_only"]:
+                stmt = _strip_trailing_citation_brackets(f["text"])
+                extra_lines.append(f"- {stmt} {f['badge']}".strip())
         built_sections_data.append({
             "title": "Additional Approved Provisions",
             "committed_markdown": "\n".join(extra_lines),
@@ -407,6 +530,8 @@ YOUR INSTRUCTIONS:
         }
         for r in new_db_rows
     ]
+    for s_dict in out_sections:
+        _attach_media_to_section_dict(s_dict)
     full_md = compile_deliverable_markdown(doc_title, out_sections, doc_name_map, executive_summary=exec_summary)
     pdf_meta = await _persist_deliverable_pdf_and_complete_run(
         thread_id=thread_id,

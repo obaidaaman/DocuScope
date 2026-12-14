@@ -1,14 +1,16 @@
 import os
+import base64
 import shutil
 import hashlib
 import asyncio
 from typing import List, Dict, Any, Optional
 from fastapi import UploadFile, HTTPException, BackgroundTasks
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from ..models.db_models import Document, DocumentChunk, Project
-from ..ingestion.pipeline import run_document_ingestion
+from ..ingestion.content_extractor import extract_page_visuals
+from ..ingestion.pipeline import IMAGES_DIR, run_document_ingestion
 from ..storage.s3_service import (
     upload_file_to_s3,
     generate_s3_presigned_url,
@@ -62,12 +64,10 @@ async def upload_documents_controller(
 
     for file in files:
         if not file.filename.lower().endswith(".pdf"):
-            response_items.append({
-                "filename": file.filename,
-                "status": "REJECTED",
-                "reason": "Only PDF documents are supported"
-            })
-            continue
+            raise HTTPException(
+                status_code=400,
+                detail="Only PDF documents are supported"
+            )
 
         temp_path = os.path.join(STORAGE_DIR, f"temp_{file.filename}")
         with open(temp_path, "wb") as buffer:
@@ -252,3 +252,60 @@ async def download_document_controller(
         )
 
     raise HTTPException(status_code=404, detail="Stored PDF file could not be found.")
+
+
+async def get_document_page_image_controller(
+    document_id: int,
+    page_number: int,
+    image_index: int,
+    db: AsyncSession,
+):
+    doc = await db.get(Document, document_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    chunk = await db.scalar(
+        select(DocumentChunk).where(
+            DocumentChunk.document_id == document_id,
+            DocumentChunk.page_number == page_number,
+        )
+    )
+    meta = (chunk.metadata_info or {}) if chunk else {}
+    assets = meta.get("image_assets") or []
+    asset = next(
+        (a for a in assets if isinstance(a, dict) and a.get("img_index") == image_index),
+        None,
+    )
+
+    img_fname = f"doc_{document_id}_p{page_number}_img{image_index}.jpg"
+    if asset:
+        if asset.get("s3_key"):
+            signed_url = await asyncio.to_thread(
+                generate_s3_presigned_url,
+                asset["s3_key"],
+                img_fname,
+                True,
+                3600,
+                "image/jpeg",
+            )
+            if signed_url:
+                return RedirectResponse(url=signed_url, status_code=307)
+
+        local_p = asset.get("local_path")
+        if local_p and os.path.exists(local_p):
+            return FileResponse(path=local_p, media_type="image/jpeg", filename=img_fname)
+
+    # Fallback for pre-existing ingested PDFs: crop page visual on demand and cache locally
+    fallback_path = os.path.join(IMAGES_DIR, img_fname)
+    if os.path.exists(fallback_path):
+        return FileResponse(path=fallback_path, media_type="image/jpeg", filename=img_fname)
+
+    if doc.storage_path and os.path.exists(doc.storage_path):
+        crops_b64 = await asyncio.to_thread(extract_page_visuals, doc.storage_path, page_number, [])
+        if 0 <= image_index < len(crops_b64):
+            img_bytes = base64.b64decode(crops_b64[image_index])
+            with open(fallback_path, "wb") as f:
+                f.write(img_bytes)
+            return Response(content=img_bytes, media_type="image/jpeg")
+
+    raise HTTPException(status_code=404, detail="Extracted visual image not found.")

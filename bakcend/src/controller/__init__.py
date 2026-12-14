@@ -4,6 +4,7 @@ from .document_controller import (
     get_document_chunks_controller,
     retry_document_controller,
     download_document_controller,
+    get_document_page_image_controller,
 )
 from .reconciliation_controller import (
     preview_clusters_controller,

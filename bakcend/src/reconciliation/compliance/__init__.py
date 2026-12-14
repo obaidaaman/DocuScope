@@ -19,6 +19,7 @@ from .audit_service import (
     run_compliance_audit,
     check_and_broadcast_compliance,
 )
+from .rulebook_comparator import run_rulebook_compliance_pipeline
 
 __all__ = [
     "AsyncSessionLocal",
@@ -35,5 +36,6 @@ __all__ = [
     "_compare_sections_with_source",
     "run_compliance_audit",
     "check_and_broadcast_compliance",
+    "run_rulebook_compliance_pipeline",
 ]
 

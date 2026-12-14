@@ -36,6 +36,7 @@ from ..controller.compliance_controller import (
     get_compliance_audit_controller,
     start_compliance_check_controller,
     finalize_deliverable_controller,
+    upload_and_compare_rulebook_controller,
 )
 from ..reconciliation.live_pipeline import execute_live_pipeline_workflow
 
@@ -309,6 +310,21 @@ async def start_compliance_check(
     return await start_compliance_check_controller(
         thread_id=thread_id,
         request=request,
+        db=db,
+    )
+
+
+@router.post("/{thread_id}/upload-rulebook")
+async def upload_rulebook_and_compare(
+    thread_id: str,
+    file: UploadFile = File(...),
+    project_id: Optional[int] = Form(None),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    return await upload_and_compare_rulebook_controller(
+        thread_id=thread_id,
+        file=file,
+        project_id=project_id,
         db=db,
     )
 

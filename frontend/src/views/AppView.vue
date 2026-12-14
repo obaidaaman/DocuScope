@@ -22,6 +22,7 @@ const inspectedDocName = ref('')
 const showCustomModal = ref(false)
 const selectedReviewItem = ref(null)
 const reportCopied = ref(false)
+const rulebookFileInput = ref(null)
 
 const isPipelineBusy = computed(() =>
   workspace.livePipelineActive || workspace.isReconciling || workspace.isPreviewing
@@ -73,19 +74,15 @@ watch(activeTab, async (newTab) => {
 async function ensureFinalDeliverableReady() {
   if (!workspace.activeThreadId) return
   await workspace.fetchReviewItems(workspace.activeThreadId)
-  const secs = await workspace.fetchDeliverables(workspace.activeThreadId)
-  if (
-    workspace.pendingConflictCount === 0
-    && secs
-    && secs.length > 0
-    && secs.some(s => s.category !== 'ORGANIZED_SECTION')
-    && !workspace.isBuildingDeliverable
-  ) {
-    try {
-      await workspace.buildFinalDeliverable(false)
-    } catch {
-      // handled in store
-    }
+  await workspace.fetchComplianceAudit(workspace.activeThreadId)
+  await workspace.fetchDeliverables(workspace.activeThreadId)
+}
+
+async function handleGenerateFinalDeliverable() {
+  try {
+    await workspace.buildFinalDeliverable(true)
+  } catch {
+    // surfaced via workspace.actionError
   }
 }
 
@@ -213,8 +210,32 @@ async function resolveCompliance(item, action) {
   }
 }
 
+async function resolveAdoptRulebook(item) {
+  const adoptOpt = (item.options || []).find(o => o.option_id === 'opt_adopt_rulebook') || item.options?.[0]
+  if (!adoptOpt) return
+  await resolveAdoptOption(item, adoptOpt)
+}
+
+function triggerRulebookUpload() {
+  rulebookFileInput.value?.click()
+}
+
+async function onRulebookFileSelected(event) {
+  const file = event.target.files?.[0]
+  if (event.target) event.target.value = ''
+  if (!file) return
+  try {
+    const res = await workspace.uploadRulebookAndCheck(file)
+    if (res && res.pending_compliance_reviews > 0) {
+      activeTab.value = 'review'
+    }
+  } catch {
+    // error surfaced via workspace.actionError
+  }
+}
+
 function returnToDeliverableWhenReviewsComplete() {
-  if (workspace.pendingConflictCount === 0) {
+  if (workspace.pendingReviewCount === 0) {
     activeTab.value = 'deliverable'
     ensureFinalDeliverableReady()
   }
@@ -231,9 +252,14 @@ async function handleCustomResolution({ reviewItemId, action, customText }) {
 }
 
 // 5. Step 6 Deliverables & Full Report Export (Markdown + Copy + Print/PDF)
-const canExportDeliverable = computed(() =>
+const isDeliverableFinalized = computed(() =>
   workspace.deliverables.length > 0
-  && workspace.pendingConflictCount === 0
+  && workspace.deliverables.every(s => s.category === 'ORGANIZED_SECTION')
+)
+
+const canExportDeliverable = computed(() =>
+  isDeliverableFinalized.value
+  && workspace.pendingReviewCount === 0
   && !workspace.isBuildingDeliverable
 )
 
@@ -251,6 +277,23 @@ function parseDeliverableLines(md) {
     .map(l => l.trim())
     .filter(Boolean)
     .map(l => l.replace(/^[-*]\s+/, ''))
+}
+
+function sectionDisplayLines(section) {
+  const md = section && 'display_markdown' in section
+    ? section.display_markdown
+    : section?.committed_markdown
+  return parseDeliverableLines(md)
+}
+
+function sectionTextCitations(section) {
+  const cits = section?.citations || []
+  const hasExactMedia = Boolean(
+    (section?.exact_tables && section.exact_tables.length)
+    || (section?.exact_images && section.exact_images.length)
+  )
+  if (!hasExactMedia) return cits
+  return cits.filter(c => !['TABLE', 'IMAGE'].includes(c.source_type))
 }
 
 const compiledReportMarkdown = computed(() => {
@@ -678,7 +721,9 @@ function exportPdfReport() {
             <div class="card-top">
               <div class="topic-info">
                 <div class="badges">
-                  <span class="tag tag-danger">{{ item.item_type }}</span>
+                  <span class="tag tag-danger">
+                    {{ item.item_type === 'COMPLIANCE' ? 'RULEBOOK CONFLICT' : item.item_type }}
+                  </span>
                   <span class="tag tag-sev" :class="item.severity.toLowerCase()">
                     {{ item.severity }} SEVERITY
                   </span>
@@ -735,25 +780,33 @@ function exportPdfReport() {
                 <div class="buttons-row">
                   <template v-if="item.item_type === 'COMPLIANCE'">
                     <button
+                      v-if="item.options && item.options.some(o => o.option_id === 'opt_adopt_rulebook')"
+                      class="btn btn-ink sm"
+                      :disabled="workspace.isResolving"
+                      @click="resolveAdoptRulebook(item)"
+                    >
+                      Adopt Rulebook Rule
+                    </button>
+                    <button
                       class="btn btn-outline sm"
                       :disabled="workspace.isResolving"
                       @click="resolveCompliance(item, 'APPROVE_AS_IS')"
                     >
-                      Approve Section As-Is
+                      Keep Deliverable As-Is (Waiver)
                     </button>
                     <button
                       class="btn btn-outline sm"
                       :disabled="workspace.isResolving"
                       @click="openCustomResolution(item)"
                     >
-                      Rewrite Section…
+                      Write Custom Clause…
                     </button>
                     <button
                       class="btn btn-outline sm alert"
                       :disabled="workspace.isResolving"
                       @click="resolveReject(item)"
                     >
-                      Reject Section
+                      Remove Violating Clause
                     </button>
                   </template>
                   <template v-else-if="item.options && item.options.length">
@@ -804,21 +857,34 @@ function exportPdfReport() {
       </section>
 
       <!-- ========================================================================= -->
-      <!-- TAB 4: Step 6 — Final AI-Organized Deliverable & Export -->
+      <!-- TAB 4: Step 5B Pre-Build Rulebook Gate & Step 6 Final Deliverable -->
       <!-- ========================================================================= -->
       <section v-if="activeTab === 'deliverable'" class="tab-content">
         <div class="content-header deliverable-header">
           <div>
-            <span class="label faint">Stage 06 · Final Deliverable</span>
-            <h2>{{ deliverableTitle }}</h2>
+            <span class="label faint">
+              {{
+                isDeliverableFinalized
+                  ? 'Stage 06 · Final Reconciled Deliverable'
+                  : 'Stage 05B · Pre-Deliverable Rulebook Gate'
+              }}
+            </span>
+            <h2>
+              {{
+                isDeliverableFinalized
+                  ? deliverableTitle
+                  : 'Review Approved Facts & Build Final Deliverable'
+              }}
+            </h2>
             <p class="soft">
               {{
-                deliverableSummary
-                || 'Built strictly from Approved facts (unique facts, multi-document agreements, and your selected conflict winners) with [Document Name, Page X] citations.'
+                isDeliverableFinalized
+                  ? (deliverableSummary || 'Built strictly from Approved facts with [Document Name, Page X] citations.')
+                  : 'Optionally upload a Source-of-Truth Rulebook PDF to catch compliance contradictions first, or generate the Final Deliverable & PDF directly.'
               }}
             </p>
           </div>
-          <div class="deliverable-actions">
+          <div v-if="isDeliverableFinalized" class="deliverable-actions">
             <button
               class="btn btn-outline sm"
               :disabled="!canExportDeliverable"
@@ -844,24 +910,111 @@ function exportPdfReport() {
         </div>
 
         <div v-if="workspace.pendingConflictCount > 0" class="empty-state frame">
-          <p class="h3">{{ workspace.pendingConflictCount }} Conflict(s) Still Pending</p>
-          <small>Resolve all conflicts in the Review Gate before building and exporting the final deliverable.</small>
+          <p class="h3">{{ workspace.pendingConflictCount }} Document Conflict(s) Still Pending</p>
+          <small>Resolve all cross-document conflicts in the Review Gate before Rulebook verification or Final Deliverable generation.</small>
           <button class="btn btn-ink sm" style="margin-top: 14px" @click="activeTab = 'review'">
             Open Review Gate →
           </button>
         </div>
 
         <div v-else-if="workspace.isBuildingDeliverable" class="empty-state frame">
-          <p class="h3">Organizing Final Deliverable…</p>
-          <small>Pulling approved facts, excluding rejected claims, and attaching [Document Name, Page X] citations.</small>
+          <p class="h3">Generating Final Deliverable &amp; PDF…</p>
+          <small>Organizing approved facts, rendering PDF report, and uploading to Supabase S3.</small>
         </div>
 
         <div v-else-if="!workspace.deliverables.length" class="empty-state frame">
-          <p class="h3">No Approved Deliverables Yet</p>
-          <small>Upload and reconcile documents to generate the final deliverable.</small>
+          <p class="h3">No Approved Facts Yet</p>
+          <small>Upload and reconcile documents to collect approved &amp; unique facts.</small>
         </div>
 
         <div v-else class="deliverables-stack">
+          <!-- Pre-Build Gate Card (Shown BEFORE Final Organized Deliverable is Built) -->
+          <div v-if="!isDeliverableFinalized" class="rulebook-check-card frame">
+            <div class="rulebook-card-main">
+              <div>
+                <span class="label faint">Pre-Build Gate · {{ workspace.deliverables.length }} Approved &amp; Unique Facts Ready</span>
+                <h3>Verify Against a Rulebook PDF or Generate Final Deliverable</h3>
+                <p class="soft">
+                  Compare your approved &amp; unique facts against any compliance policy or rulebook PDF with <code>gpt-6-sol</code> first, then generate the final organized deliverable &amp; S3 PDF once.
+                </p>
+              </div>
+              <div class="rulebook-card-actions">
+                <input
+                  ref="rulebookFileInput"
+                  type="file"
+                  accept=".pdf"
+                  style="display: none"
+                  @change="onRulebookFileSelected"
+                />
+                <button
+                  class="btn btn-outline sm"
+                  :disabled="workspace.isCheckingCompliance || workspace.isBuildingDeliverable"
+                  @click="triggerRulebookUpload"
+                >
+                  {{
+                    workspace.isCheckingCompliance
+                      ? 'Checking Rulebook…'
+                      : (workspace.complianceAudit?.source_truth_doc_id ? 'Upload Different Rulebook PDF' : 'Upload Rulebook PDF (Compliance Check)')
+                  }}
+                </button>
+                <button
+                  class="btn btn-ink sm"
+                  :disabled="workspace.pendingReviewCount > 0 || workspace.isCheckingCompliance || workspace.isBuildingDeliverable"
+                  @click="handleGenerateFinalDeliverable"
+                >
+                  Generate Final Deliverable &amp; PDF →
+                </button>
+              </div>
+            </div>
+
+            <div v-if="workspace.isCheckingCompliance" class="rulebook-banner info">
+              <span>Extracting Rulebook rules, matching approved facts in SQL, and running <code>gpt-6-sol</code> inversion check…</span>
+            </div>
+
+            <div
+              v-else-if="workspace.pendingComplianceCount > 0"
+              class="rulebook-banner danger"
+            >
+              <div>
+                <strong>{{ workspace.pendingComplianceCount }} Rulebook Contradiction(s) Detected</strong>
+                <span v-if="workspace.complianceAudit?.source_of_truth">
+                  against <code>{{ workspace.complianceAudit.source_of_truth }}</code> — resolve before generating the Final Deliverable.
+                </span>
+              </div>
+              <button class="btn btn-ink sm" @click="activeTab = 'review'">
+                Resolve Rulebook Conflicts →
+              </button>
+            </div>
+
+            <div
+              v-else-if="
+                workspace.complianceAudit
+                && workspace.complianceAudit.source_truth_doc_id
+                && ['COMPLIANT', 'HUMAN_APPROVED'].includes(workspace.complianceAudit.status)
+              "
+              class="rulebook-banner success"
+            >
+              <span>
+                ✓ Approved against <strong>{{ workspace.complianceAudit.source_of_truth }}</strong> —
+                click <strong>Generate Final Deliverable &amp; PDF →</strong> to build the final report.
+              </span>
+            </div>
+          </div>
+
+          <!-- Post-Build Verification Banner (Shown AFTER Final Deliverable is Generated) -->
+          <div
+            v-else-if="
+              workspace.complianceAudit
+              && workspace.complianceAudit.source_truth_doc_id
+              && ['COMPLIANT', 'HUMAN_APPROVED'].includes(workspace.complianceAudit.status)
+            "
+            class="rulebook-banner success"
+          >
+            <span>
+              ✓ Verified compliant against Source-of-Truth Rulebook: <strong>{{ workspace.complianceAudit.source_of_truth }}</strong>
+            </span>
+          </div>
+
           <article
             v-for="s in workspace.deliverables"
             :key="s.id"
@@ -869,26 +1022,72 @@ function exportPdfReport() {
           >
             <div class="deliv-head">
               <div>
-                <span class="label gold">Approved Section</span>
+                <span class="label gold">{{ isDeliverableFinalized ? 'Approved Section' : 'Approved Fact (Pre-Build)' }}</span>
                 <h3>{{ s.title || s.category }}</h3>
               </div>
               <span class="deliv-date" v-if="s.created_at">{{ new Date(s.created_at).toLocaleDateString() }}</span>
             </div>
 
-            <div class="deliv-text">
+            <div v-if="sectionDisplayLines(s).length" class="deliv-text">
               <ul style="margin: 0; padding-left: 18px; display: grid; gap: 8px;">
                 <li
-                  v-for="(line, lidx) in parseDeliverableLines(s.committed_markdown)"
+                  v-for="(line, lidx) in sectionDisplayLines(s)"
                   :key="lidx"
                   v-html="formatLineWithCitationBadges(line)"
                 ></li>
               </ul>
             </div>
 
-            <div class="deliv-citations" v-if="s.citations && s.citations.length">
+            <!-- Exact Table View (Header + Approved Rows Only, No Prose Summary) -->
+            <div v-if="s.exact_tables && s.exact_tables.length" class="deliv-media-stack">
+              <div
+                v-for="(tbl, tidx) in s.exact_tables"
+                :key="'tbl-' + tidx"
+                class="deliv-table-wrap"
+              >
+                <div class="deliv-table-scroll">
+                  <table class="deliv-exact-table">
+                    <thead v-if="tbl.headers && tbl.headers.length">
+                      <tr>
+                        <th v-for="(h, hidx) in tbl.headers" :key="'h-' + hidx">{{ h }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="(row, ridx) in tbl.rows" :key="'r-' + ridx">
+                        <td v-for="(cell, cidx) in row" :key="'c-' + cidx">{{ cell }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="deliv-media-source">
+                  <code>{{ tbl.badge || ('[' + (tbl.filename || ('Doc ' + tbl.doc_id)) + ', Page ' + tbl.page_number + ']') }}</code>
+                </div>
+              </div>
+            </div>
+
+            <!-- Exact Cropped Visual / Chart Image View (No Vision Summary Prose) -->
+            <div v-if="s.exact_images && s.exact_images.length" class="deliv-media-stack">
+              <figure
+                v-for="(img, iidx) in s.exact_images"
+                :key="'img-' + iidx"
+                class="deliv-figure-card"
+              >
+                <img
+                  :src="apiUrl(img.image_url)"
+                  :alt="img.badge || 'Extracted document figure'"
+                  class="deliv-exact-img"
+                  loading="lazy"
+                />
+                <figcaption class="deliv-media-source">
+                  <code>{{ img.badge || ('[' + (img.filename || ('Doc ' + img.doc_id)) + ', Page ' + img.page_number + ']') }}</code>
+                </figcaption>
+              </figure>
+            </div>
+
+            <div class="deliv-citations" v-if="sectionTextCitations(s).length">
               <span class="label faint">Verified Source Quotes:</span>
               <div class="citations-row">
-                <div v-for="(c, cidx) in s.citations" :key="cidx" class="deliv-cit-chip">
+                <div v-for="(c, cidx) in sectionTextCitations(s)" :key="cidx" class="deliv-cit-chip">
                   <code>[{{ c.filename || ('Doc ' + c.doc_id) }}, Page {{ c.page_number }}]</code>
                   <span>“{{ c.exact_quote }}”</span>
                 </div>
@@ -924,9 +1123,7 @@ function exportPdfReport() {
 </template>
 
 <style scoped>
-/* =========================================================
-   REDUCTO STUDIO SHELL (LEFT SIDEBAR + WHITE CANVAS)
-   ========================================================= */
+
 .studio-shell {
   min-height: 100vh;
   display: grid;
@@ -1769,6 +1966,84 @@ function exportPdfReport() {
   white-space: pre-wrap;
 }
 
+.deliv-media-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.deliv-table-wrap {
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.deliv-table-scroll {
+  overflow-x: auto;
+}
+
+.deliv-exact-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+
+.deliv-exact-table th {
+  background: var(--paper-deep);
+  color: var(--ink);
+  font-weight: 600;
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.deliv-exact-table td {
+  padding: 10px 14px;
+  color: var(--ink);
+  border-bottom: 1px solid var(--hairline);
+  vertical-align: top;
+}
+
+.deliv-exact-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.deliv-figure-card {
+  margin: 0;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--paper);
+}
+
+.deliv-exact-img {
+  display: block;
+  max-width: 100%;
+  max-height: 460px;
+  width: auto;
+  margin: 12px auto;
+  border-radius: 4px;
+}
+
+.deliv-media-source {
+  padding: 8px 12px;
+  background: var(--paper);
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.deliv-media-source code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--paper-deep);
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
 .deliv-citations {
   background: var(--paper);
   padding: 14px 16px;
@@ -1851,6 +2126,56 @@ function exportPdfReport() {
 .compliance-result.fail { background: var(--danger-soft); color: var(--danger); }
 .compliance-result.needs_review { background: var(--paper-deep); color: var(--ink); }
 .compliance-result.not_applicable { background: var(--paper-deep); color: var(--ink-soft); }
+
+.rulebook-check-card {
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--surface);
+}
+.rulebook-card-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.rulebook-card-main h3 {
+  font-size: 1.04rem;
+  font-weight: 600;
+  margin: 4px 0;
+}
+.rulebook-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.rulebook-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 15px;
+  border-radius: var(--radius-sm, 6px);
+  font-size: 13.5px;
+  border: 1px solid var(--hairline);
+}
+.rulebook-banner.info {
+  background: var(--paper-deep);
+  color: var(--ink);
+}
+.rulebook-banner.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: rgba(185, 28, 28, 0.25);
+}
+.rulebook-banner.success {
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: rgba(21, 128, 61, 0.25);
+}
 
 :deep(.cit-inline-pill) {
   display: inline-block;

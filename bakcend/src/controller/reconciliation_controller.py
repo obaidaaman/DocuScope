@@ -26,7 +26,12 @@ from ..models.pydantic_models import (
 )
 from ..reconciliation.compliance import check_and_broadcast_compliance
 from ..reconciliation.clusterer import build_topic_clusters
-from ..reconciliation.deliverable_builder import build_final_deliverable, compile_deliverable_markdown
+from ..reconciliation.deliverable_builder import (
+    ORGANIZED_CATEGORY_TAG,
+    build_final_deliverable,
+    compile_deliverable_markdown,
+)
+from ..reconciliation.deliverable_media import enrich_deliverable_sections_with_exact_media
 from ..reconciliation.graph import reconciliation_graph
 from .compliance_controller import (
     get_compliance_audit_controller,
@@ -209,7 +214,8 @@ async def get_deliverable_sections_controller(
             "citations": cits,
             "created_at": s.created_at,
         })
-    return out
+    is_organized = bool(out) and all(item["category"] == ORGANIZED_CATEGORY_TAG for item in out)
+    return await enrich_deliverable_sections_with_exact_media(out, db, is_organized=is_organized)
 
 
 async def build_final_deliverable_controller(
@@ -285,13 +291,137 @@ async def get_deliverable_report_controller(
     }
 
 
-# handle phase 2 compliance item resolution (approve as is, custom, reject)
+# handle phase 2 compliance item resolution on raw approved facts before Step 6 final deliverable build
 async def _resolve_compliance_review_item(
     thread_id: str,
     item: ReviewItem,
     res_action: Any,
     db: AsyncSession
 ) -> None:
+    options_list = getattr(item, "options_json", None) or []
+    target_section_ids: List[int] = []
+    violating_claim_ids: List[int] = []
+    adopted_rule_ids: List[int] = []
+
+    for opt in options_list:
+        if isinstance(opt, dict) and opt.get("target_section_ids"):
+            target_section_ids = sorted({
+                int(sid) for sid in (opt.get("target_section_ids") or []) if isinstance(sid, int) and sid > 0
+            })
+            violating_claim_ids = sorted({
+                int(cid) for cid in (opt.get("violating_claim_ids") or []) if isinstance(cid, int) and cid > 0
+            })
+            if opt.get("adopted_rule_ids"):
+                adopted_rule_ids = sorted({
+                    int(rid) for rid in (opt.get("adopted_rule_ids") or []) if isinstance(rid, int) and rid > 0
+                })
+            break
+
+    # Pre-build Rulebook raw fact & claim-status resolution
+    if target_section_ids:
+        primary_section = await db.get(DeliverableSection, target_section_ids[0])
+        if not primary_section:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Approved fact '{item.category}' was not found.",
+            )
+        extra_section_ids = target_section_ids[1:]
+        chosen_opt_id = getattr(res_action, "chosen_option_id", None)
+
+        # 1. Keep Deliverable Fact As-Is (Approved Exception / Waiver)
+        if res_action.action == "APPROVE_AS_IS" or (
+            res_action.action == "APPROVE_DOC" and chosen_opt_id == "opt_keep_deliverable"
+        ):
+            content_hash = hashlib.sha256((primary_section.committed_markdown or "").encode("utf-8")).hexdigest()
+            item.resolution_notes = f"Action: APPROVE_AS_IS (Waiver) | SHA256:{content_hash}"
+            return
+
+        # 2. Adopt Rulebook Rule (Violating claims -> REJECTED, Rulebook rules -> APPROVED)
+        if res_action.action == "APPROVE_DOC":
+            adopt_opt = next(
+                (
+                    o for o in options_list
+                    if isinstance(o, dict)
+                    and (o.get("option_id") == chosen_opt_id or o.get("option_id") == "opt_adopt_rulebook")
+                ),
+                None,
+            )
+            if not adopt_opt:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No Rulebook option found to adopt.",
+                )
+
+            if violating_claim_ids:
+                await db.execute(
+                    update(DocumentClaim)
+                    .where(DocumentClaim.id.in_(violating_claim_ids))
+                    .values(status="REJECTED")
+                )
+            if adopted_rule_ids:
+                await db.execute(
+                    update(DocumentClaim)
+                    .where(DocumentClaim.id.in_(adopted_rule_ids))
+                    .values(status="APPROVED")
+                )
+
+            clause = (adopt_opt.get("option_label") or "").strip()
+            rule_cits = adopt_opt.get("citations") or []
+            primary_section.title = item.category
+            primary_section.committed_markdown = clause
+            primary_section.citations_json = rule_cits
+
+            if extra_section_ids:
+                await db.execute(
+                    delete(DeliverableSection).where(DeliverableSection.id.in_(extra_section_ids))
+                )
+
+            content_hash = hashlib.sha256(clause.encode("utf-8")).hexdigest()
+            item.resolution_notes = f"Action: ADOPT_RULEBOOK | {clause} | SHA256:{content_hash}"
+            return
+
+        # 3. Custom Compliant Clause (Violating claims -> REJECTED, custom fact stored)
+        if res_action.action == "CUSTOM_RESOLUTION" and res_action.custom_text:
+            clean_custom = res_action.custom_text.strip()
+            if violating_claim_ids:
+                await db.execute(
+                    update(DocumentClaim)
+                    .where(DocumentClaim.id.in_(violating_claim_ids))
+                    .values(status="REJECTED")
+                )
+            primary_section.title = item.category
+            primary_section.committed_markdown = (
+                f"**Analyst Approved Compliance Resolution:**\n\n{clean_custom}"
+            )
+            primary_section.citations_json = []
+            if extra_section_ids:
+                await db.execute(
+                    delete(DeliverableSection).where(DeliverableSection.id.in_(extra_section_ids))
+                )
+            content_hash = hashlib.sha256(primary_section.committed_markdown.encode("utf-8")).hexdigest()
+            item.resolution_notes = f"Action: CUSTOM_RESOLUTION | {clean_custom} | SHA256:{content_hash}"
+            return
+
+        # 4. Reject / Remove Violating Fact (Violating claims -> REJECTED, raw fact deleted)
+        if res_action.action == "REJECT":
+            if violating_claim_ids:
+                await db.execute(
+                    update(DocumentClaim)
+                    .where(DocumentClaim.id.in_(violating_claim_ids))
+                    .values(status="REJECTED")
+                )
+            await db.execute(
+                delete(DeliverableSection).where(DeliverableSection.id.in_(target_section_ids))
+            )
+            item.resolution_notes = "Action: REJECT | Violating fact excluded from deliverable"
+            return
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Choose adopt rulebook rule, keep as-is, custom resolution, or reject.",
+        )
+
+    # Legacy section-level compliance fallback
     section_result = await db.execute(
         select(DeliverableSection).where(
             DeliverableSection.run_thread_id == thread_id,

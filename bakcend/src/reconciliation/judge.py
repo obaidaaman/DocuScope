@@ -1,9 +1,7 @@
-import os
 import asyncio
 from typing import List, Dict, Set
-from langchain_openai import ChatOpenAI
-from dotenv import load_dotenv
 
+from ..models.llm_provider import JUDGE_MODEL, judge_llm as llm, structured_judge
 from ..models.pydantic_models import (
     TopicCluster,
     SectionClaim,
@@ -12,16 +10,6 @@ from ..models.pydantic_models import (
     BucketJudgeOutput,
     JudgeVerdict,
 )
-
-load_dotenv()
-
-JUDGE_MODEL = os.getenv("OPENAI_JUDGE_MODEL", "gpt-6-sol")
-llm = ChatOpenAI(
-    model=JUDGE_MODEL,
-    reasoning_effort="medium",
-    use_responses_api=True,
-)
-structured_judge = llm.with_structured_output(BucketJudgeOutput, include_raw=True)
 
 
 def _est_tokens(text_str: str) -> int:
@@ -184,7 +172,7 @@ def _build_bucket_claim_map(cluster: TopicCluster) -> Dict[int, SectionClaim]:
             cid = cl.claim_id if cl.claim_id is not None else -idx
             claim_map[cid] = cl
     else:
-        # Backwards-compatible fallback if a caller passes only passages
+        
         for idx, p in enumerate(cluster.passages, 1):
             cid = -idx
             claim_map[cid] = SectionClaim(

@@ -56,7 +56,7 @@ async def ingest_documents_node(state: ReconciliationState) -> Dict[str, Any]:
             })
 
         await run_document_ingestion(doc_id=d_id, file_path=f_path)
-
+    
         async with AsyncSessionLocal() as session:
             chunks_res = await session.execute(
                 select(DocumentChunk).where(DocumentChunk.document_id == d_id)

@@ -1,20 +1,19 @@
-import os
 import asyncio
+import base64
+import os
 from typing import List, Dict, Any
-from openai import AsyncOpenAI
-from dotenv import load_dotenv
-
 from sqlalchemy import delete
+
 from ..database import AsyncSessionLocal
 from ..models.db_models import Document, DocumentChunk, DocumentClaim
+from ..models.llm_provider import openai_client, EMBEDDING_MODEL
+from ..storage.s3_service import upload_bytes_to_s3
 from .partitioner import partition_pdf_by_page
 from .content_extractor import extract_chunk_details
 from .summarizer import extract_image_facts, generate_ai_summary_if_needed
 
-load_dotenv()
-
-openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-EMBEDDING_MODEL = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
+IMAGES_DIR = os.path.join(os.getcwd(), "storage", "images")
+os.makedirs(IMAGES_DIR, exist_ok=True)
 
 
 async def run_document_ingestion(doc_id: int, file_path: str):
@@ -44,37 +43,65 @@ async def run_document_ingestion(doc_id: int, file_path: str):
             chunk_records: List[Dict[str, Any]] = []
             texts_to_embed: List[str] = []
 
-            # Step 2: Per-page details, Vision AI image facts, and searchable content
+            # Step 2: Per-page details, Vision AI image facts, exact image persistence, and searchable content
             for i, page_bucket in enumerate(pages):
                 details = await asyncio.to_thread(extract_chunk_details, page_bucket, file_path)
+                page_num = details["page_number"]
+                raw_images_b64: List[str] = details["images"] or []
 
-                image_facts: List[str] = await extract_image_facts(
-                    images=details["images"],
-                    page_text=details["text"],
-                    page_number=details["page_number"],
-                )
+                image_facts: List[str] = []
+                image_assets: List[Dict[str, Any]] = []
+
+                for img_idx, img_b64 in enumerate(raw_images_b64):
+                    img_bytes = base64.b64decode(img_b64)
+                    img_fname = f"doc_{doc_id}_p{page_num}_img{img_idx}.jpg"
+                    local_img_path = os.path.join(IMAGES_DIR, img_fname)
+                    with open(local_img_path, "wb") as img_f:
+                        img_f.write(img_bytes)
+
+                    s3_img_key = f"projects/{doc.project_id or 'general'}/images/{img_fname}"
+                    uploaded_img_key = await asyncio.to_thread(
+                        upload_bytes_to_s3,
+                        img_bytes,
+                        s3_img_key,
+                        "image/jpeg",
+                    )
+                    per_img_facts = await extract_image_facts(
+                        images=[img_b64],
+                        page_text=details["text"],
+                        page_number=page_num,
+                    )
+                    image_facts.extend(per_img_facts)
+                    image_assets.append({
+                        "img_index": img_idx,
+                        "local_path": local_img_path,
+                        "s3_key": uploaded_img_key,
+                        "url": f"/documents/{doc_id}/pages/{page_num}/images/{img_idx}",
+                        "facts": per_img_facts,
+                    })
 
                 searchable_content = await generate_ai_summary_if_needed(
                     text=details["text"],
                     tables=details["tables"],
                     image_facts=image_facts,
-                    page_number=details["page_number"],
+                    page_number=page_num,
                 )
 
                 tables_list: List[str] = list(details["tables"]) if details["tables"] else []
 
                 chunk_records.append({
                     "chunk_index": i,
-                    "page_number": details["page_number"],
+                    "page_number": page_num,
                     "searchable_content": searchable_content,
                     "raw_text": details["text"],
                     "tables_html": tables_list,
                     "image_facts": image_facts,
-                    "has_images": len(image_facts) > 0,
+                    "has_images": len(image_assets) > 0 or len(image_facts) > 0,
                     "metadata_info": {
                         "filename": doc.filename,
                         "types": details["types"],
-                        "pages_spanned": [details["page_number"]],
+                        "pages_spanned": [page_num],
+                        "image_assets": image_assets,
                     },
                 })
 

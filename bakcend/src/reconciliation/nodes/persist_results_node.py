@@ -27,6 +27,27 @@ async def persist_results_node(state: ReconciliationState) -> Dict[str, Any]:
     created_review_items: List[Dict[str, Any]] = []
     async with AsyncSessionLocal() as session:
         try:
+            run_row = await session.scalar(
+                select(ReconciliationRun).where(ReconciliationRun.thread_id == thread_id)
+            )
+            if run_row:
+                run_row.status = "REVIEW_PENDING"
+            else:
+                project_id = None
+                if doc_ids:
+                    project_id = await session.scalar(
+                        select(Document.project_id)
+                        .where(Document.id.in_(doc_ids), Document.project_id.is_not(None))
+                        .limit(1)
+                    )
+                run_row = ReconciliationRun(
+                    thread_id=thread_id,
+                    project_id=project_id,
+                    status="REVIEW_PENDING",
+                )
+                session.add(run_row)
+                await session.flush()
+
             await session.execute(delete(ReviewItem).where(ReviewItem.run_thread_id == thread_id))
             await session.execute(delete(DeliverableSection).where(DeliverableSection.run_thread_id == thread_id))
             await session.execute(delete(ComplianceAudit).where(ComplianceAudit.run_thread_id == thread_id))
@@ -120,12 +141,6 @@ async def persist_results_node(state: ReconciliationState) -> Dict[str, Any]:
                     citations_json=unique_citation,
                 )
                 session.add(section)
-
-            run_row = await session.scalar(
-                select(ReconciliationRun).where(ReconciliationRun.thread_id == thread_id)
-            )
-            if run_row:
-                run_row.status = "REVIEW_PENDING"
 
             await session.commit()
 

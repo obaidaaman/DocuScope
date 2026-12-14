@@ -129,6 +129,22 @@ class TestS3AndCompletedRun(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["latest_run"]["report_pdf_url"], "/reconciliation/thread_done99/report-pdf")
         self.assertEqual(payload["documents"][0]["download_url"], "/documents/97/download")
 
+    def test_run_thread_id_foreign_keys_link_child_tables_to_reconciliation_runs(self):
+        from sqlalchemy.orm import configure_mappers
+        from src.models.db_models import (
+            ComplianceAudit,
+            DeliverableSection,
+            ReviewItem,
+        )
+
+        configure_mappers()
+        for model in (ReviewItem, DeliverableSection, ComplianceAudit):
+            col = model.__table__.c.run_thread_id
+            fks = list(col.foreign_keys)
+            self.assertEqual(len(fks), 1, f"{model.__tablename__}.run_thread_id missing FK")
+            self.assertEqual(fks[0].target_fullname, "reconciliation_runs.thread_id")
+            self.assertEqual(fks[0].ondelete, "CASCADE")
+
 
 if __name__ == "__main__":
     unittest.main()

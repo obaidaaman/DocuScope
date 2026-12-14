@@ -1,16 +1,10 @@
 import asyncio
-import os
 import sys
 from typing import Any, Dict, List, Mapping, Sequence
-from langchain_openai import ChatOpenAI
 from sqlalchemy import text
 
+from ...models.llm_provider import compliance_judge
 from ...models.pydantic_models import BatchComplianceVerdict
-
-compliance_judge = ChatOpenAI(
-    model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-    temperature=0,
-).with_structured_output(BatchComplianceVerdict)
 
 _SOURCE_CANDIDATE_LIMIT = 3
 _MIN_SIMILARITY_THRESHOLD = 0.45

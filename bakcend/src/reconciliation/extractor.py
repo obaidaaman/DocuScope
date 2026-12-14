@@ -1,14 +1,17 @@
-import os
 import re
 import asyncio
 from typing import List, Dict, Any, Optional
-from openai import AsyncOpenAI
-from langchain_openai import ChatOpenAI
 from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
-from dotenv import load_dotenv
 
 from ..models.db_models import Document, DocumentChunk, DocumentClaim
+from ..models.llm_provider import (
+    EXTRACTOR_MODEL,
+    EMBEDDING_MODEL,
+    openai_client,
+    profile_llm,
+    page_claims_llm,
+)
 from ..models.pydantic_models import (
     DocHeaderProfile,
     PageClaimItem,
@@ -17,14 +20,8 @@ from ..models.pydantic_models import (
     DocumentExtraction,
 )
 
-load_dotenv()
-
-EXTRACTOR_MODEL = os.getenv("OPENAI_EXTRACTOR_MODEL", "gpt-4o-mini")
-EMBEDDING_MODEL = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
 _PAGE_CONCURRENCY = 8
 _EMBED_BATCH_SIZE = 500
-
-openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 
 async def _embed_claim_texts(texts: List[str]) -> List[List[float]]:
@@ -37,10 +34,6 @@ async def _embed_claim_texts(texts: List[str]) -> List[List[float]]:
         resp = await openai_client.embeddings.create(model=EMBEDDING_MODEL, input=batch)
         vectors.extend(item.embedding for item in resp.data)
     return vectors
-
-_extractor_base = ChatOpenAI(model=EXTRACTOR_MODEL, temperature=0)
-profile_llm = _extractor_base.with_structured_output(DocHeaderProfile, include_raw=True)
-page_claims_llm = _extractor_base.with_structured_output(PageClaimsOutput, include_raw=True)
 
 
 def _norm_ws(s: str) -> str:

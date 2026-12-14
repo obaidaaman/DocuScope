@@ -1,17 +1,8 @@
-import os
 from typing import List
-from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage
-from dotenv import load_dotenv
 
+from ..models.llm_provider import OPENAI_MODEL, vision_llm, structured_vision_llm
 from ..models.pydantic_models import ImageFactsOutput
-
-load_dotenv()
-
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-vision_llm = ChatOpenAI(model=OPENAI_MODEL, temperature=0)
-
-structured_vision_llm = vision_llm.with_structured_output(ImageFactsOutput)
 
 
 async def extract_image_facts(

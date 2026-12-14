@@ -9,6 +9,7 @@ from ..controller import (
     get_document_chunks_controller,
     retry_document_controller,
     download_document_controller,
+    get_document_page_image_controller,
 )
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -70,4 +71,19 @@ async def download_document(
         document_id=document_id,
         db=db,
         inline=inline,
+    )
+
+
+@router.get("/{document_id}/pages/{page_number}/images/{image_index}")
+async def get_document_page_image(
+    document_id: int,
+    page_number: int,
+    image_index: int,
+    db: AsyncSession = Depends(get_db),
+):
+    return await get_document_page_image_controller(
+        document_id=document_id,
+        page_number=page_number,
+        image_index=image_index,
+        db=db,
     )

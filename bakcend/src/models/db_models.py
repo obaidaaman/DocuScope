@@ -60,6 +60,10 @@ class Project(Base):
     organization: Mapped[Optional["Organization"]] = relationship(back_populates="projects")
     creator: Mapped[Optional["User"]] = relationship(back_populates="projects")
     documents: Mapped[List["Document"]] = relationship(back_populates="project", cascade="all, delete-orphan")
+    reconciliation_runs: Mapped[List["ReconciliationRun"]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+    )
 
 
 class Document(Base):
@@ -132,7 +136,11 @@ class ReviewItem(Base):
     __tablename__ = "review_items"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    run_thread_id: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
+    run_thread_id: Mapped[str] = mapped_column(
+        ForeignKey("reconciliation_runs.thread_id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
     item_type: Mapped[str] = mapped_column(String(50), default="CONFLICT")
     category: Mapped[str] = mapped_column(String(255), nullable=False)
     severity: Mapped[str] = mapped_column(String(50), default="MEDIUM")
@@ -143,24 +151,37 @@ class ReviewItem(Base):
     resolution_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
+    run: Mapped["ReconciliationRun"] = relationship(back_populates="review_items")
+
 
 class DeliverableSection(Base):
     __tablename__ = "deliverable_sections"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    run_thread_id: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
+    run_thread_id: Mapped[str] = mapped_column(
+        ForeignKey("reconciliation_runs.thread_id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
     category: Mapped[str] = mapped_column(String(255), nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     committed_markdown: Mapped[str] = mapped_column(Text, nullable=False)
     citations_json: Mapped[Optional[Any]] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
+    run: Mapped["ReconciliationRun"] = relationship(back_populates="deliverable_sections")
+
 
 class ComplianceAudit(Base):
     __tablename__ = "compliance_audits"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    run_thread_id: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
+    run_thread_id: Mapped[str] = mapped_column(
+        ForeignKey("reconciliation_runs.thread_id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
     status: Mapped[str] = mapped_column(String(50), nullable=False)
     result_json: Mapped[Dict[str, Any]] = mapped_column(JSONB, nullable=False)
     source_truth_doc_id: Mapped[Optional[int]] = mapped_column(
@@ -173,6 +194,8 @@ class ComplianceAudit(Base):
         server_default=func.now(),
         onupdate=func.now(),
     )
+
+    run: Mapped["ReconciliationRun"] = relationship(back_populates="compliance_audit")
 
 
 class ReconciliationRun(Base):
@@ -191,3 +214,18 @@ class ReconciliationRun(Base):
     report_local_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    project: Mapped[Optional["Project"]] = relationship(back_populates="reconciliation_runs")
+    review_items: Mapped[List["ReviewItem"]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+    )
+    deliverable_sections: Mapped[List["DeliverableSection"]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+    )
+    compliance_audit: Mapped[Optional["ComplianceAudit"]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )

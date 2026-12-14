@@ -330,3 +330,53 @@ class OrganizedDeliverableOutput(BaseModel):
         default_factory=list,
         description="Thematic sections organizing every approved fact cleanly"
     )
+
+
+# ============================================================================
+# STEP 7: RULEBOOK / SOURCE-OF-TRUTH INVERSION DETECTION MODELS
+# ============================================================================
+
+class RulebookContradictionFinding(BaseModel):
+    verdict: Literal["ENTAILMENT", "CONTRADICTION", "NEUTRAL"] = Field(
+        description=(
+            "ENTAILMENT if deliverable facts comply with the rulebook rules; "
+            "CONTRADICTION if any deliverable fact violates or contradicts a rulebook rule; "
+            "NEUTRAL if the rulebook does not govern or prohibit this specific fact."
+        )
+    )
+    confidence: float = Field(
+        default=0.9,
+        ge=0.0,
+        le=1.0,
+        description="Confidence score between 0.0 and 1.0 for this classification",
+    )
+    severity: Literal["HIGH", "MEDIUM", "LOW"] = Field(
+        default="MEDIUM",
+        description="HIGH for direct financial, legal, or security limit violations; MEDIUM or LOW for minor policy deviations",
+    )
+    violating_fact_ids: List[int] = Field(
+        default_factory=list,
+        description="Exact integer FACT #<id> number(s) from DELIVERABLE FACTS that violate the rulebook (required when verdict='CONTRADICTION')",
+    )
+    violated_rule_ids: List[int] = Field(
+        default_factory=list,
+        description="Exact integer RULE #<id> number(s) from RULEBOOK RULES that are contradicted (required when verdict='CONTRADICTION')",
+    )
+    explanation: str = Field(
+        default="",
+        description="Clear, concise explanation of how the deliverable fact violates the cited rulebook rule",
+    )
+    suggested_compliant_clause: str = Field(
+        default="",
+        description=(
+            "Drop-in replacement statement for the violating deliverable fact(s) that makes it compliant "
+            "with the cited rulebook rule (preserve party names and context; do NOT include trailing [Doc, Page] brackets)"
+        ),
+    )
+
+
+class RulebookBundleOutput(BaseModel):
+    findings: List[RulebookContradictionFinding] = Field(
+        default_factory=list,
+        description="Inversion assessment findings comparing the deliverable facts in this bundle against the rulebook rules",
+    )

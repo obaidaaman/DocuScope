@@ -119,6 +119,7 @@ async def get_project_controller(
                 "id": d.id,
                 "filename": d.filename,
                 "status": d.status,
+                "doc_type": getattr(d, "doc_type", None),
                 "s3_key": d.s3_key,
                 "download_url": f"/documents/{d.id}/download",
                 "created_at": d.created_at
