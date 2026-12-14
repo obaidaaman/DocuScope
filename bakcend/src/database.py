@@ -3,7 +3,7 @@ from dotenv import load_dotenv
 from sqlalchemy.ext.asyncio import AsyncAttrs, async_sessionmaker, create_async_engine, AsyncSession
 from sqlalchemy.orm import DeclarativeBase
 
-# Load .env from root or current dir
+
 load_dotenv()
 
 raw_url = os.getenv("DATABASE_URL") or os.getenv("DATABASE_URI") or "postgresql+asyncpg://analyst:analyst_secret@localhost:5433/vendor_analyst"
@@ -16,7 +16,7 @@ elif raw_url.startswith("postgres://"):
 else:
     DATABASE_URL = raw_url
 
-# Support PgBouncer / Supabase transaction pooler if detected
+
 is_pgbouncer = "pooler.supabase.com" in DATABASE_URL or ":6543" in DATABASE_URL
 
 engine_kwargs = {"echo": False}

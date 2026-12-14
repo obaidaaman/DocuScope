@@ -3,7 +3,7 @@ from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from ..models.db_models import Project, Organization, User, Document
+from ..models.db_models import Project, Organization, User, Document, ReconciliationRun
 
 async def create_project_controller(
     name: str,
@@ -84,17 +84,44 @@ async def get_project_controller(
     docs_res = await db.execute(docs_query)
     docs = docs_res.scalars().all()
 
+    run_stmt = (
+        select(ReconciliationRun)
+        .where(ReconciliationRun.project_id == project_id)
+        .order_by(ReconciliationRun.id.desc())
+        .limit(1)
+    )
+    latest_run_row = await db.scalar(run_stmt)
+    latest_run = None
+    if latest_run_row:
+        latest_run = {
+            "thread_id": latest_run_row.thread_id,
+            "status": latest_run_row.status,
+            "report_filename": latest_run_row.report_filename,
+            "report_s3_key": latest_run_row.report_s3_key,
+            "report_pdf_url": (
+                f"/reconciliation/{latest_run_row.thread_id}/report-pdf"
+                if latest_run_row.status == "COMPLETED"
+                else None
+            ),
+            "created_at": latest_run_row.created_at,
+            "completed_at": latest_run_row.completed_at,
+        }
+
     return {
         "id": project.id,
         "name": project.name,
         "org_id": project.org_id,
         "created_by_id": project.created_by_id,
         "created_at": project.created_at,
+        "latest_run": latest_run,
         "documents": [
             {
                 "id": d.id,
                 "filename": d.filename,
                 "status": d.status,
+                "doc_type": getattr(d, "doc_type", None),
+                "s3_key": d.s3_key,
+                "download_url": f"/documents/{d.id}/download",
                 "created_at": d.created_at
             }
             for d in docs

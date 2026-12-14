@@ -1,20 +1,16 @@
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import List, Dict, Any, Optional
-from pydantic import BaseModel
+from typing import List, Dict, Any
 
 from ..database import get_db
 from ..models.db_models import User
+from ..models.pydantic_models import CreateProjectRequest
 from ..auth.dependencies import get_current_user
 from ..controller.project_controller import (
     create_project_controller,
     list_projects_controller,
     get_project_controller
 )
-
-class CreateProjectRequest(BaseModel):
-    name: str
-    org_id: Optional[int] = None
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 

@@ -1,23 +1,7 @@
-from typing import Optional
-from pydantic import BaseModel
+from ..models.pydantic_models import (
+    Login,
+    Register,
+    UserResponse,
+)
 
-class Login(BaseModel):
-    email: str
-    password: str
-
-class Register(BaseModel):
-    email: str
-    password: str
-    first_name: str
-    last_name: str
-    phone: Optional[str] = None
-    org_id: Optional[int] = None
-    org_name: Optional[str] = None
-
-class UserResponse(BaseModel):
-    id: int
-    email: str
-    first_name: str
-    last_name: str
-    phone: Optional[str] = None
-    org_id: Optional[int] = None
+__all__ = ["Login", "Register", "UserResponse"]

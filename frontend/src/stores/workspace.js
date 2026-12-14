@@ -11,19 +11,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // Reconciliation state
   const selectedDocIds = ref([])
-  const similarityThreshold = ref(0.45)
+  const similarityThreshold = ref(0.65)
   const maxPairs = ref(300)
   const activeThreadId = ref('')
   const clustersPreview = ref(null)
   const reconciliationResult = ref(null)
   const reviewItems = ref([])
   const deliverables = ref([])
+  const deliverableReport = ref(null)
   const complianceAudit = ref(null)
 
   // Loading flags
   const isPreviewing = ref(false)
   const isReconciling = ref(false)
   const isResolving = ref(false)
+  const isBuildingDeliverable = ref(false)
   const isCheckingCompliance = ref(false)
   const isFinalizingDeliverable = ref(false)
   const isUploading = ref(false)
@@ -80,9 +82,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     try {
       const { data } = await api.get(`/projects/${projectId}`)
       currentProject.value = data
-      // auto select first 3 parsed docs by default if available
-      const parsed = data.documents?.filter(d => d.status === 'PARSED') || []
-      selectedDocIds.value = parsed.slice(0, 3).map(d => d.id)
+      if (data?.latest_run?.thread_id) {
+        activeThreadId.value = data.latest_run.thread_id
+      } else {
+        activeThreadId.value = ''
+      }
+      deliverableReport.value = null
+      complianceAudit.value = null
+      reviewItems.value = []
+      deliverables.value = []
+      // auto select non-rulebook parsed docs by default if available
+      const parsed = data.documents?.filter(d => d.status === 'PARSED' && d.doc_type !== 'RULEBOOK') || []
+      selectedDocIds.value = parsed.map(d => d.id)
     } catch (err) {
       actionError.value = errorMessage(err)
     } finally {
@@ -188,6 +199,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         thread_id: thread
       }
       complianceAudit.value = null
+      deliverableReport.value = null
       const { data } = await api.post('/reconciliation/reconcile', payload)
       reconciliationResult.value = data
       activeThreadId.value = data.thread_id
@@ -221,8 +233,71 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     try {
       const { data } = await api.get(`/reconciliation/${tid}/deliverables`)
       deliverables.value = data
+      return data
     } catch (err) {
       actionError.value = errorMessage(err)
+      return []
+    }
+  }
+
+  async function buildFinalDeliverable(force = false) {
+    if (!activeThreadId.value) return null
+    isBuildingDeliverable.value = true
+    actionError.value = ''
+    try {
+      const { data } = await api.post(
+        `/reconciliation/${activeThreadId.value}/build-deliverable?force=${force}`
+      )
+      deliverableReport.value = data
+      if (data?.sections) {
+        deliverables.value = data.sections
+      }
+      await refreshCurrentProject()
+      return data
+    } catch (err) {
+      actionError.value = errorMessage(err)
+      throw new Error(errorMessage(err))
+    } finally {
+      isBuildingDeliverable.value = false
+    }
+  }
+
+  async function fetchComplianceAudit(threadId = null) {
+    const tid = threadId || activeThreadId.value
+    if (!tid) return null
+    try {
+      const { data } = await api.get(`/reconciliation/${tid}/compliance`)
+      complianceAudit.value = data
+      return data
+    } catch {
+      return null
+    }
+  }
+
+  async function uploadRulebookAndCheck(file) {
+    if (!activeThreadId.value || !file) return null
+    isCheckingCompliance.value = true
+    actionError.value = ''
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      if (currentProjectId.value) {
+        formData.append('project_id', String(currentProjectId.value))
+      }
+      const { data } = await api.post(
+        `/reconciliation/${activeThreadId.value}/upload-rulebook`,
+        formData,
+        { headers: { 'Content-Type': 'multipart/form-data' } }
+      )
+      complianceAudit.value = data
+      await fetchReviewItems(activeThreadId.value)
+      await refreshCurrentProject()
+      return data
+    } catch (err) {
+      actionError.value = errorMessage(err)
+      throw new Error(errorMessage(err))
+    } finally {
+      isCheckingCompliance.value = false
     }
   }
 
@@ -271,7 +346,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  async function resolveConflict(reviewItemId, action, chosenDocId = null, customText = null) {
+  async function resolveConflict(reviewItemId, action, chosenDocId = null, customText = null, chosenOptionId = null) {
     if (!activeThreadId.value) return
     isResolving.value = true
     actionError.value = ''
@@ -283,6 +358,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             review_item_id: reviewItemId,
             action,
             chosen_doc_id: chosenDocId,
+            chosen_option_id: chosenOptionId,
             custom_text: customText
           }
         ]
@@ -291,6 +367,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       // re-sync review items and deliverables
       await fetchReviewItems(activeThreadId.value)
       await fetchDeliverables(activeThreadId.value)
+      await refreshCurrentProject()
       if (data.compliance_audit) {
         complianceAudit.value = data.compliance_audit
       }
@@ -451,6 +528,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       activeThreadId.value = data.thread_id
       selectedDocIds.value = data.doc_ids || []
       complianceAudit.value = null
+      deliverableReport.value = null
 
       connectWebSocket(data.thread_id, onStageAdvance)
       startReconciliationSyncPolling(data.thread_id, onStageAdvance)
@@ -480,6 +558,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const { data } = await api.post('/reconciliation/start-live-from-docs', payload)
       activeThreadId.value = data.thread_id
       complianceAudit.value = null
+      deliverableReport.value = null
 
       connectWebSocket(data.thread_id, onStageAdvance)
       startReconciliationSyncPolling(data.thread_id, onStageAdvance)
@@ -489,6 +568,32 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       actionError.value = errorMessage(err)
       throw new Error(errorMessage(err))
     }
+  }
+
+  function resetState() {
+    if (activeSyncPoll) {
+      clearInterval(activeSyncPoll)
+      activeSyncPoll = null
+    }
+    if (activeSocket) {
+      try { activeSocket.close() } catch {}
+      activeSocket = null
+    }
+    projects.value = []
+    currentProjectId.value = null
+    currentProject.value = null
+    selectedDocIds.value = []
+    activeThreadId.value = ''
+    clustersPreview.value = null
+    reconciliationResult.value = null
+    reviewItems.value = []
+    deliverables.value = []
+    deliverableReport.value = null
+    complianceAudit.value = null
+    livePipelineActive.value = false
+    liveStatusStage.value = ''
+    liveStatusMessage.value = ''
+    actionError.value = ''
   }
 
   return {
@@ -505,6 +610,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     reconciliationResult,
     reviewItems,
     deliverables,
+    deliverableReport,
     complianceAudit,
     pendingReviewCount,
     pendingConflictCount,
@@ -515,6 +621,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     isPreviewing,
     isReconciling,
     isResolving,
+    isBuildingDeliverable,
     isCheckingCompliance,
     isFinalizingDeliverable,
     actionError,
@@ -529,6 +636,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     runReconciliation,
     fetchReviewItems,
     fetchDeliverables,
+    buildFinalDeliverable,
+    fetchComplianceAudit,
+    uploadRulebookAndCheck,
     startComplianceCheck,
     finalizeDeliverable,
     resolveConflict,
@@ -538,6 +648,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     liveStatusMessage,
     connectWebSocket,
     startLivePipeline,
-    startLiveReconciliation
+    startLiveReconciliation,
+    resetState
   }
 })
