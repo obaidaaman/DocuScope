@@ -117,6 +117,6 @@ app.include_router(project_router)
 app.include_router(document_router)
 app.include_router(reconciliation_router)
 
-@app.get("/health", tags=["system"])
+@app.api_route("/health", methods=["GET", "HEAD"], tags=["system"])
 async def health_check():
     return {"status": "healthy", "service": "SuperDocs Analyst Engine"}
